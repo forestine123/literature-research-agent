@@ -338,6 +338,7 @@ def test_live_contract_pipeline_with_bounded_supplement_and_audit(tmp_path, supp
         EvidenceAudit,
         EvidenceCorrection,
         Extraction,
+        FrontMatter,
         Outline,
         Plan,
         Relevance,
@@ -395,6 +396,14 @@ def test_live_contract_pipeline_with_bounded_supplement_and_audit(tmp_path, supp
                 if supplement_from == "write" and len(data["evidence"]) < 2:
                     return Review(approved=False, issues=["缺少比较证据"], rejected_paragraphs=[0])
                 return Review(approved=True)
+            if schema is FrontMatter:
+                claim = Claim(text="保留原文用于核验", evidence_ids=[data["evidence"][0]["id"]])
+                return FrontMatter(
+                    abstract=claim,
+                    keywords=["证据", "核验", "综述"],
+                    introduction=[claim],
+                    conclusion=[claim],
+                )
             raise AssertionError(schema)
 
     class Search:
@@ -476,3 +485,27 @@ def test_review_rejects_inconsistent_verdict_and_out_of_range_indices():
     with pytest.raises(ValueError, match="段落下标"):
         validate_review(Review(approved=False, issues=["缺少支持"], rejected_paragraphs=[2]), 2)
     validate_review(Review(approved=True), 2)
+
+
+def test_frontmatter_rejects_unsupported_editorial_claims(tmp_path):
+    from litresearch.workbench.schemas import FrontMatter, Review
+
+    class RejectingModel:
+        async def json(self, stage, instruction, data, schema, validator=None):
+            if schema is FrontMatter:
+                claim = Claim(text="未经支持的总结", evidence_ids=["E-1"])
+                return FrontMatter(
+                    abstract=claim,
+                    keywords=["证据", "核验", "综述"],
+                    introduction=[claim],
+                    conclusion=[claim],
+                )
+            return Review(approved=False, issues=["原文不支持此总结"], rejected_paragraphs=[0])
+
+    store = Store(tmp_path)
+    tid = store.create(Request(topic="首尾内容审查", mode="live"))
+    store.checkpoint(tid, {"evidence": [{"id": "E-1"}], "sections": []}, "write")
+    engine = Engine(store, tid, model=RejectingModel())
+    run(engine.write_frontmatter())
+    assert "frontmatter" not in engine.state
+    assert any("未通过" in warning for warning in engine.state["warnings"])

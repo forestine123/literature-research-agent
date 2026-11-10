@@ -22,6 +22,7 @@ from .schemas import (
     EvidenceAudit,
     Extraction,
     Finding,
+    FrontMatter,
     Outline,
     Paper,
     Plan,
@@ -570,7 +571,7 @@ class Engine:
                 ]
             )
         else:
-            section_limit = min(6, max(2, len(self.state["papers"]) + 1))
+            section_limit = min(5, max(2, len(self.state["papers"]) + 1))
             outline = await self.model.json(
                 "outline",
                 f"生成最多{section_limit}章的综述大纲，涵盖样本研究范围、方法比较、实验条件和局限。优先按比较问题组织，不为每篇论文各开一章；合并重复讨论的基准、方法和结论。每章绑定已有证据，缺乏证据时合并章节而非虚构。",
@@ -686,11 +687,51 @@ class Engine:
                 {"title": plan["title"], **section.model_dump(), "model_reviewed": reviewed}
             )
             self.save("write", f"第 {index + 1} 节写作完成")
+        if self.request.mode == "live" and not self.state.get("frontmatter"):
+            await self.write_frontmatter()
         self.state["report"] = render_report(self.request, self.state)
         (self.folder / "report.md").write_text(self.state["report"], encoding="utf-8")
         (self.folder / "report.json").write_text(
             json.dumps(self.state, ensure_ascii=False, indent=2), encoding="utf-8"
         )
+
+    async def write_frontmatter(self):
+        """以完整正文为依据生成首尾，仍逐项绑定证据并接受语义审查。"""
+        evidence = self.state["evidence"]
+        ids = {e["id"] for e in evidence}
+        material = {
+            "topic": self.request.topic,
+            "focus": self.request.focus,
+            "sections": self.state["sections"],
+            "evidence": evidence,
+        }
+        feedback = []
+        for attempt in range(2):
+            result = await self.model.json(
+                "write",
+                "为已有综述写摘要、引言和结论。摘要为220至350个汉字的一段，依次说明研究问题、比较视角、2项主要发现与适用边界；不要写执行过程、证据条数或引用编号。关键词3至5个，每个2至15字。引言1至2段，解释问题意义、本文比较问题与范围，不复述摘要。结论1至2段，直接回答研究问题并提出有材料支持的启示，不加入正文未论证的结果。各部分绑定已有evidence_ids；不使用【直接证据】等内部标签，不冒称系统性综述、不声称穷尽检索、不编造创新。",
+                {**material, "revision_issues": feedback},
+                FrontMatter,
+                validator=lambda r: validate_claims(
+                    [r.abstract, *r.introduction, *r.conclusion], ids
+                ),
+            )
+            claims = [result.abstract, *result.introduction, *result.conclusion]
+            validate_claims(claims, ids)
+            review = await self.model.json(
+                "write",
+                "这是基于多篇文献新撰写的综述，不是某一篇来源论文的摘要。核验摘要、引言和结论是否被所附原文支持，只标注实质事实问题、过度概括和新增无依据结论。允许明确限定的跨论文综合分析及本文提出的比较视角，不要求原作者逐字提出同一分类。不得因为综合推断不出现在某一篇原文而拒绝；不得要求摘要加入不必要的具体数字。不把措辞偏好或可接受的表述列为错误。段落下标从0开始。",
+                {"paragraphs": [c.model_dump() for c in claims], "evidence": evidence},
+                Review,
+                validator=lambda r: validate_review(r, len(claims)),
+            )
+            self.emit("review", "write", "摘要、引言与结论证据审查", review.model_dump())
+            if review.approved:
+                self.state["frontmatter"] = result.model_dump()
+                self.save("write", "摘要、引言与结论已生成并通过模型证据审查")
+                return
+            feedback = review.issues
+        self.state["warnings"].append("首尾内容未通过模型证据审查，采用已有分析的抽取式摘要与结论")
 
     async def supplement_writing(self, plan, review):
         if (
@@ -732,21 +773,40 @@ def render_report(request, state):
         f"本次围绕“{safe(request.topic)}”开展文献调研，检索得到 {len(state['papers'])} 篇候选文献，形成 {len(state['evidence'])} 条可追溯证据。下文按方法、实验条件和局限组织样本分析；阅读覆盖与来源状态另行列明。",
         "",
     ]
-    for claim in state.get("analysis", {}).get("claims", [])[:2]:
+    frontmatter = state.get("frontmatter", {})
+    if frontmatter:
+        lines = lines[: lines.index("## 摘要") + 1] + [
+            "",
+            safe(frontmatter["abstract"]["text"]),
+            "",
+        ]
+    for claim in [] if frontmatter else state.get("analysis", {}).get("claims", [])[:2]:
         lines += [
             safe(claim["text"]) + " " + " ".join(f"[{eid}]" for eid in claim["evidence_ids"]),
             "",
         ]
     lines += [
-        "关键词：" + "；".join(safe(t) for t in state.get("plan", {}).get("subtopics", [])[:5]),
+        "关键词："
+        + "；".join(
+            safe(t)
+            for t in frontmatter.get("keywords", state.get("plan", {}).get("subtopics", [])[:5])
+        ),
         "",
     ]
+    if frontmatter:
+        lines += ["## 引言", ""]
+        for claim in frontmatter["introduction"]:
+            lines += [
+                safe(claim["text"]) + " " + " ".join(f"[{eid}]" for eid in claim["evidence_ids"]),
+                "",
+            ]
     lines += [
         "## 调研范围与来源",
         "",
         f"- 调研要求：{safe(request.focus) or '按主题开展调研'}",
         f"- 年份范围：{request.year_from}—{request.year_to}；候选上限：{request.max_papers} 篇。",
         "- 文中实验数据来自论文原文，不代表本系统复现实验或下载了原始数据集。",
+        "- 分析方法：按研究主题筛选候选文献，区分全文与摘要材料；从选中内容块提取带原文位置的证据，按研究问题、方法与实验条件进行叙述性比较。来源限制及完整检索记录见附录；本报告未实施穷尽检索或正式偏倚风险评估。",
     ]
     for note in state.get("diagnostics", []):
         lines.append(
@@ -809,12 +869,12 @@ def render_report(request, state):
         "以下归纳限于本次获取的材料，不代表对整个领域的穷尽检索。",
         "",
     ]
-    for claim in state.get("analysis", {}).get("claims", [])[-3:]:
+    for claim in frontmatter.get("conclusion", state.get("analysis", {}).get("claims", [])[-3:]):
         lines += [
             safe(claim["text"]) + " " + " ".join(f"[{eid}]" for eid in claim["evidence_ids"]),
             "",
         ]
-    for gap in state.get("analysis", {}).get("gaps", [])[:4]:
+    for gap in [] if frontmatter else state.get("analysis", {}).get("gaps", [])[:4]:
         lines += ["- 后续需核验或补充：" + safe(gap)]
     lines += ["", "## 参考文献", ""]
     for paper in state["papers"]:

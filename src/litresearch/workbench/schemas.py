@@ -136,6 +136,13 @@ class Claim(Record):
     evidence_ids: list[str] = Field(min_length=1, max_length=20)
 
 
+class FrontMatter(Record):
+    abstract: Claim
+    keywords: list[str] = Field(min_length=3, max_length=5)
+    introduction: list[Claim] = Field(min_length=1, max_length=2)
+    conclusion: list[Claim] = Field(min_length=1, max_length=2)
+
+
 class Analysis(Record):
     claims: list[Claim] = Field(max_length=30)
     gaps: list[str] = Field(default_factory=list, max_length=10)
@@ -152,7 +159,7 @@ class Outline(Record):
 
 
 class Section(Record):
-    paragraphs: list[Claim] = Field(min_length=1, max_length=12)
+    paragraphs: list[Claim] = Field(min_length=1, max_length=5)
 
 
 class Review(Record):

@@ -21,3 +21,28 @@ def test_report_discloses_sources_and_excludes_unread_comparisons():
     assert "筛除文献（不参与方法比较）" in report
     comparison = report.split("### 研究方法与实验条件")[1].split("## 证据索引")[0]
     assert "已筛除论文" not in comparison
+
+
+def test_reviewed_frontmatter_replaces_repeated_analysis():
+    claim = {"text": "审查后的研究结论", "evidence_ids": ["E-test-1"]}
+    state = dict(
+        papers=[],
+        readings={},
+        sections=[],
+        evidence=[],
+        warnings=[],
+        diagnostics=[],
+        analysis={"claims": [{"text": "不应重复的旧摘要", "evidence_ids": ["E-test-1"]}]},
+        frontmatter={
+            "abstract": {**claim, "text": "简洁的研究摘要"},
+            "keywords": ["研究", "比较", "证据"],
+            "introduction": [claim],
+            "conclusion": [claim],
+        },
+    )
+    report = render_report(Request(topic="首尾组织验证", mode="live"), state)
+    assert "## 引言" in report
+    assert "不应重复的旧摘要" not in report
+    abstract = report.split("## 摘要")[1].split("## 引言")[0]
+    assert "简洁的研究摘要" in abstract and "E-test" not in abstract
+    assert "[E-test-1]" in report.split("## 引言")[1]
