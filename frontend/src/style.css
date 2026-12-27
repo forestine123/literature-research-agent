@@ -202,8 +202,7 @@ time {
 }
 .error,
 .task-error,
-.chat-error,
-.warning-text {
+.chat-error {
   color: var(--danger);
   background: #fff1ef;
 }
