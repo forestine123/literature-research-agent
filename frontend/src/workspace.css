@@ -77,6 +77,14 @@
 }
 .actions {
   gap: 6px;
+  flex: none;
+}
+.actions .task-control {
+  white-space: nowrap;
+}
+.actions .cancel-task:enabled:hover {
+  color: var(--danger);
+  background: #fff2ef;
 }
 .actions button {
   padding: 0 8px;
@@ -200,6 +208,20 @@
   padding: 2px 4px;
   white-space: nowrap;
 }
+.report .reading-coverage th,
+.report .reading-coverage td:not(:first-child) {
+  min-width: 0;
+  white-space: nowrap;
+}
+.report .reading-coverage td:first-child {
+  min-width: 160px;
+  width: 100%;
+}
+.report .original-pdf {
+  color: var(--link);
+  font-weight: 500;
+  white-space: nowrap;
+}
 .report a:hover {
   text-decoration: underline;
 }
@@ -294,6 +316,7 @@
 }
 .paper-meta,
 .evidence-card footer {
+  flex-wrap: wrap;
   row-gap: 4px;
 }
 .panel-title {
@@ -434,6 +457,7 @@
     font-size: 13px;
     gap: 3px;
   }
+  .actions .task-control span,
   .tabs button span,
   .tabs svg,
   .export summary span,

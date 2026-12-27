@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from "vue";
 import {
   Check,
   ChevronLeft,
@@ -7,12 +7,12 @@ import {
   FilePenLine,
   FileText,
   FolderClock,
-  Pencil,
   RotateCcw,
   Search,
   Trash2,
   X,
 } from "lucide-vue-next";
+import ProjectMenu from "./ProjectMenu.vue";
 import type { Project } from "./useProjects";
 
 const props = defineProps<{ items: Project[]; active: string; trash: boolean; busy: boolean }>();
@@ -25,6 +25,8 @@ const emit = defineEmits<{
 }>();
 const query = ref("");
 const menu = ref("");
+const trigger = shallowRef<HTMLButtonElement>();
+const menuItem = computed(() => props.items.find((item) => item.id === menu.value));
 const editing = ref("");
 const title = ref("");
 const search = ref<HTMLInputElement | null>(null);
@@ -79,11 +81,11 @@ const groups = computed(() => {
 const activeRun = (item: Project) => ["queued", "running", "cancelling"].includes(item.status);
 const displayName = (item: Project) => item.title || "未命名调研";
 function cancel() {
-  menu.value = "";
+  closeMenu();
   editing.value = "";
 }
 function edit(item: Project) {
-  menu.value = "";
+  closeMenu();
   editing.value = item.id;
   title.value = displayName(item);
   nextTick(() => (document.getElementById("edit-project-title") as HTMLInputElement | null)?.select());
@@ -93,10 +95,23 @@ function rename(id: string) {
   emit("rename", id, title.value.trim());
   cancel();
 }
-function blurMenu(event: FocusEvent) {
-  const row = event.currentTarget as HTMLElement;
-  if (!row.contains(event.relatedTarget as Node | null)) menu.value = "";
+function openMenu(event: MouseEvent | KeyboardEvent, item: Project) {
+  if (menu.value === item.id && event.type === "click") {
+    closeMenu();
+    return;
+  }
+  trigger.value = event.currentTarget as HTMLButtonElement;
+  menu.value = item.id;
 }
+function closeMenu() {
+  menu.value = "";
+  trigger.value = undefined;
+}
+function remove(item: Project) {
+  closeMenu();
+  emit("remove", item);
+}
+watch(() => props.active, closeMenu);
 watch(
   () => props.trash,
   () => {
@@ -151,15 +166,14 @@ watch(query, cancel);
       <Trash2 :size="15" />
     </button>
   </div>
-  <nav class="history" :aria-label="trash ? '回收站' : '项目列表'" @keydown.esc.stop="cancel">
+  <nav class="history" :aria-label="trash ? '回收站' : '项目列表'" @keydown.esc.stop="cancel" @scroll.passive="closeMenu">
     <section v-for="[label, rows] in groups" :key="label">
       <h3>{{ label }}</h3>
       <div
         v-for="item in rows"
         :key="item.id"
         class="project-row"
-        :class="{ selected: !trash && active === item.id }"
-        @focusout="blurMenu"
+        :class="{ selected: !trash && active === item.id, 'menu-opened': menu === item.id }"
       >
         <form class="project-edit" v-if="editing === item.id" @submit.prevent="rename(item.id)">
           <input
@@ -212,29 +226,14 @@ watch(query, cancel);
             class="icon-button project-more"
             :aria-label="'项目操作 ' + displayName(item)"
             :aria-expanded="menu === item.id"
-            title="项目操作"
+            aria-haspopup="menu"
+            :aria-controls="menu === item.id ? 'project-menu' : undefined"
             :disabled="busy"
-            @click="menu = menu === item.id ? '' : item.id"
+            @click="openMenu($event, item)"
+            @keydown.down.prevent="openMenu($event, item)"
           >
             <Ellipsis :size="17" />
           </button>
-          <div class="project-actions" v-if="menu === item.id && !trash">
-            <button type="button" class="plain" :disabled="busy" @click="edit(item)">
-              <Pencil :size="13" />重命名
-            </button>
-            <button
-              type="button"
-              class="plain"
-              :disabled="busy || activeRun(item)"
-              :title="activeRun(item) ? '请先停止调研' : undefined"
-              @click="
-                cancel();
-                emit('remove', item);
-              "
-            >
-              <Trash2 :size="13" />移入回收站
-            </button>
-          </div>
         </template>
       </div>
     </section>
@@ -242,6 +241,17 @@ watch(query, cancel);
       {{ query ? "未找到匹配项目" : trash ? "回收站为空" : "暂无项目" }}
     </p>
   </nav>
+  <ProjectMenu
+    v-if="menuItem && trigger && !trash"
+    :key="menuItem.id"
+    :item="menuItem"
+    :trigger="trigger"
+    :busy="busy"
+    :running="activeRun(menuItem)"
+    @dismiss="closeMenu"
+    @edit="edit"
+    @remove="remove"
+  />
 </template>
 
 <style scoped>
@@ -259,7 +269,6 @@ watch(query, cancel);
 .projects-heading,
 .project-row,
 .project-edit,
-.project-actions,
 .trashed {
   display: flex;
   align-items: center;
@@ -331,7 +340,6 @@ watch(query, cancel);
 .project-row button:disabled {
   background: none;
 }
-.project-actions,
 .project-edit {
   width: 100%;
   gap: 1px;
@@ -344,20 +352,17 @@ watch(query, cancel);
   min-height: 32px;
   padding: 5px 7px;
 }
-.project-actions {
-  justify-content: space-between;
-  padding: 0 3px 4px 5px;
+.project-row.menu-opened:not(.selected) {
+  background: #ebecef;
 }
-.project-actions .plain {
-  padding: 0 6px;
-  font-size: 12px;
-  gap: 5px;
-}
-.project-actions .plain:last-child:enabled:hover {
-  color: var(--danger);
+.project-row .project-more[aria-expanded="true"] {
+  color: var(--ink);
+  background: #00000009;
+  border-radius: 50%;
+  min-height: 30px;
 }
 @media (hover: hover) and (min-width: 1081px) {
-  .project-row:not(:hover, :focus-within) .project-more {
+  .project-row:not(:hover, :focus-within, .menu-opened) .project-more {
     opacity: 0;
   }
 }

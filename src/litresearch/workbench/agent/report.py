@@ -7,6 +7,38 @@ def safe(value):
     return html.escape(str(value)).replace("|", "&#124;").replace("\n", " ")
 
 
+def reading_label(reading):
+    if reading.get("level") == "excluded" or "摘要筛选不相关" in reading.get("warnings", []):
+        return "已筛除（主题不符）"
+    return {"fulltext": "全文", "abstract": "仅摘要", "unavailable": "未取得全文"}.get(
+        reading.get("level"), "等待读取"
+    )
+
+
+def comparison_row(paper, reading):
+    total = len(reading.get("blocks", []))
+    coverage = f"{len(reading.get('analysed_blocks', []))}/{total}" if total else "—"
+    return f"| {safe(paper['title'])} | {paper['year'] or '未知'} | {reading_label(reading)} | {coverage} |"
+
+
+def display_report(state):
+    """兼容旧版固定表格，仅替换精确匹配的行，不重写历史报告与引用。"""
+    report = state["report"]
+    header = "## 文献比较\n\n| 文献 | 年份 | 阅读层级 | 已分析块/全部块 |\n|---|---|---|---|\n"
+    before, separator, tail = report.partition(header)
+    if not separator:
+        return report
+    table, end, rest = tail.partition("\n\n")
+    rows = {}
+    for p in state.get("papers", []):
+        r = state.get("readings", {}).get(p["id"], {})
+        old = f"| {safe(p['title'])} | {p['year'] or '未知'} | {r.get('level', 'unavailable')} | {len(r.get('analysed_blocks', []))}/{len(r.get('blocks', []))} |"
+        rows[old] = comparison_row(p, r)
+    return (
+        before + separator + "\n".join(rows.get(row, row) for row in table.split("\n")) + end + rest
+    )
+
+
 def render_report(request, state):
     lines = [
         f"# {safe(request.topic)}",
@@ -58,7 +90,7 @@ def render_report(request, state):
             + (f"另选用 {len(request.uploads)} 篇本地 PDF。" if request.uploads else "")
         ),
         "- 文中实验数据来自论文原文，不代表本系统复现实验或下载了原始数据集。",
-        "- 分析方法：按研究主题筛选候选文献，区分全文与摘要材料；从选中内容块提取带原文位置的证据，按研究问题、方法与实验条件进行叙述性比较。来源限制及完整检索记录见附录；本报告未实施穷尽检索或正式偏倚风险评估。",
+        "- 分析方法：按研究主题筛选候选文献，核对 PDF 全文，从选中内容块提取带原文页码的证据，按研究问题、方法与实验条件进行叙述性比较。来源限制及完整检索记录见附录；本报告未实施穷尽检索或正式偏倚风险评估。",
     ]
     for note in state.get("diagnostics", []):
         lines.append(
@@ -71,6 +103,12 @@ def render_report(request, state):
     ]
     if excluded:
         lines += ["- 筛除文献（不参与方法比较）：" + "；".join(safe(p["title"]) for p in excluded)]
+    skipped = state.get("skipped_papers", [])
+    if skipped:
+        count = sum(item["kind"] == "excluded" for item in skipped)
+        lines.append(
+            f"- 按主题筛除 {count} 篇，另有 {len(skipped) - count} 篇未能核验全文，均未纳入分析和参考文献。"
+        )
     lines.append("")
     for section in state["sections"]:
         lines += ["## " + safe(section["title"]), ""]
@@ -87,9 +125,7 @@ def render_report(request, state):
     ]
     for paper in state["papers"]:
         reading = state["readings"].get(paper["id"], {})
-        lines.append(
-            f"| {safe(paper['title'])} | {paper['year'] or '未知'} | {reading.get('level', 'unavailable')} | {len(reading.get('analysed_blocks', []))}/{len(reading.get('blocks', []))} |"
-        )
+        lines.append(comparison_row(paper, reading))
     lines += [
         "",
         "### 研究方法与实验条件",
@@ -129,7 +165,10 @@ def render_report(request, state):
     for gap in [] if frontmatter else state.get("analysis", {}).get("gaps", [])[:4]:
         lines += ["- 后续需核验或补充：" + safe(gap)]
     lines += ["", "## 参考文献", ""]
+    cited = {e["paper_id"] for e in state["evidence"]}
     for paper in state["papers"]:
+        if paper["id"] not in cited:
+            continue
         lines.append(
             f"- {safe(paper['title'])} ({paper['year'] or '年份未知'}). {safe(paper['url'])} DOI: {safe(paper['doi']) or '未提供'}"
         )

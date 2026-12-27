@@ -41,7 +41,21 @@ class Record(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
 
-class Request(Record):
+class ResearchOptions(Record):
+    @model_validator(mode="before")
+    @classmethod
+    def ignore_legacy_limits(cls, data):
+        """旧客户端、草稿及检查点可能携带已移除的任务总量限制。"""
+        if isinstance(data, dict):
+            return {
+                key: value
+                for key, value in data.items()
+                if key not in {"token_budget", "max_calls"}
+            }
+        return data
+
+
+class Request(ResearchOptions):
     session_id: str = Field(default="", pattern=r"^(?:[a-f0-9]{32})?$")
     topic: str = Field(min_length=2, max_length=500)
     focus: str = Field(default="", max_length=2000)
@@ -56,8 +70,6 @@ class Request(Record):
     max_papers: PaperCount = 5
     exclude: list[str] = Field(default_factory=list, max_length=20)
     max_rounds: int = Field(default=2, ge=1, le=3)
-    max_calls: int = Field(default=80, ge=5, le=200)
-    token_budget: int = Field(default=300000, ge=1000, le=1000000)
     fulltext_required: bool = False
     uploads: list[str] = Field(default_factory=list, max_length=PAPER_LIMIT)
 
@@ -86,7 +98,7 @@ class Provider(Record):
     api_key: str = ""
     model: str = ""
     json_mode: bool = True
-    max_output_tokens: int = Field(default=4096, ge=256, le=16384)
+    max_output_tokens: int = Field(default=8192, ge=256, le=65536)
     timeout: int = Field(default=90, ge=5, le=180)
     thinking: Literal["auto", "enabled", "disabled"] = "auto"
 
@@ -137,6 +149,7 @@ class Paper(Record):
     sources: list[str] = Field(default_factory=list)
     url: str = ""
     pdf_url: str = ""
+    web_discovered: bool = False
     abstract: str = ""
     score: float = 0
     local_file: str = ""
@@ -150,9 +163,10 @@ class Block(Record):
 
 class Reading(Record):
     paper_id: str
-    level: Literal["abstract", "fulltext", "unavailable"]
+    level: Literal["abstract", "fulltext", "unavailable", "excluded"]
     blocks: list[Block]
     pages: int = 0
+    pdf_sha256: str = ""
     warnings: list[str] = Field(default_factory=list)
     analysed_blocks: list[str] = Field(default_factory=list)
 

@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
+from .agent.report import display_report
 from .runtime_log import label, log
 from .schemas import Settings
 
@@ -73,13 +74,25 @@ class Store:
         return db
 
     def latest_usage(self, task_id):
-        """预算事件可能晚于最近的阶段检查点，只取最后一条。"""
+        """用量事件可能晚于最近的阶段检查点，只取最后一条。"""
         with self.connect() as db:
             row = db.execute(
                 "SELECT detail FROM events WHERE task_id=? AND kind='usage' ORDER BY id DESC LIMIT 1",
                 (task_id,),
             ).fetchone()
         return json.loads(row[0]) if row else None
+
+    def last_frontmatter_issues(self, task_id):
+        """恢复首尾修订时保留最近一次未通过的意见，不把章节意见混入。"""
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT detail FROM events WHERE task_id=? AND kind='review' AND stage='write' ORDER BY id DESC LIMIT 1",
+                (task_id,),
+            ).fetchone()
+        review = json.loads(row[0]) if row else {}
+        if "section" in review or review.get("approved"):
+            return []
+        return review.get("issues", [])
 
     def settings(self):
         with self.connect() as db:
@@ -192,6 +205,8 @@ class Store:
         data = dict(row)
         data["request"] = json.loads(data["request"])
         data["state"] = json.loads(data["state"])
+        if data["status"] == "completed" and data["state"].get("report"):
+            data["state"]["report"] = display_report(data["state"])
         with self.connect() as db:
             data["session_id"] = db.execute(
                 "SELECT session_id FROM task_sessions WHERE task_id=?", (task_id,)
@@ -342,7 +357,7 @@ class Store:
         with self.connect() as db:
             return (
                 db.execute(
-                    "UPDATE tasks SET status='running',error='',updated=? WHERE id=? AND status IN ('queued','failed','interrupted','cancelled') AND id NOT IN (SELECT task_id FROM task_sessions WHERE session_id IN (SELECT id FROM project_trash))",
+                    "UPDATE tasks SET status='running',error='',updated=? WHERE id=? AND status IN ('queued','failed','interrupted','paused','cancelled') AND id NOT IN (SELECT task_id FROM task_sessions WHERE session_id IN (SELECT id FROM project_trash))",
                     (now(), task_id),
                 ).rowcount
                 == 1

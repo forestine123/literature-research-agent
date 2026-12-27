@@ -26,7 +26,8 @@ const labels: Record<string, string> = {
   pending: "等待执行",
   failed: "失败",
   interrupted: "已中断",
-  cancelled: "已停止",
+  paused: "已暂停",
+  cancelled: "已取消",
   cancelling: "正在停止",
 };
 function output(id: string) {
@@ -88,7 +89,7 @@ function input(id: string) {
   return (
     {
       search: props.task.request.focus || props.task.topic,
-      read: `候选文献 ${s.papers?.length || 0} 篇；区分全文、摘要与不可读取材料`,
+      read: `文献 ${s.papers?.length || 0} 篇 · 未纳入 ${s.skipped_papers?.length || 0} 篇`,
       analyse: (s.plan?.dimensions || []).join(" / "),
       outline: "依据综合分析及有效证据组织章节",
       write: "按章节证据写作，审查后保存 Markdown 与 JSON",

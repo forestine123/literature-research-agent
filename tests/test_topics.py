@@ -200,8 +200,6 @@ def test_direct_apply_uses_selected_candidate_and_only_changed_fields(tmp_path, 
         "max_papers": 8,
         "sources": ["arxiv"],
         "exclude": ["医疗"],
-        "token_budget": 200000,
-        "max_calls": 50,
         "fulltext_required": True,
     }
     calls = []

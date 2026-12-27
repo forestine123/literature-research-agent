@@ -52,7 +52,7 @@ def stage_node(name: str, handler: Node):
         if work["next_queries"]:
             # 重置 done 和登记补检索词在同一检查点完成，路由无需写库。
             ctx.emit(
-                "supplement", name, "证据不足，按剩余预算补检索", {"queries": work["next_queries"]}
+                "supplement", name, "证据不足，在指定轮次和篇数内补检索", {"queries": work["next_queries"]}
             )
             ctx.save("search", "证据缺口触发下一轮检索", work)
         else:

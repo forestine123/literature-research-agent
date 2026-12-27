@@ -58,7 +58,7 @@ async def audit_papers(state: GraphState, ctx: AgentContext) -> None:
             continue
         blocks = {b["id"]: b["text"] for b in state["readings"][pid]["blocks"]}
         revised = []
-        batch_size = 5
+        batch_size = 8
         for pos in range(0, len(selected), batch_size):
             chunk = selected[pos : pos + batch_size]
             revised.extend(await audit_batch(ctx, paper["title"], chunk, blocks))
@@ -86,28 +86,26 @@ async def synthesize(state: GraphState, ctx: AgentContext) -> Analysis:
     evidence = evidence_window(state)
     ids = {e["id"] for e in evidence}
 
-    async def ask(instruction: str, data: dict) -> Analysis:
-        ctx.check()
-        result = await ctx.model.json(
-            "analyse",
-            instruction,
-            {**data, "evidence": evidence},
-            Analysis,
-            validator=lambda result: validate_claims(result.claims, ids),
-        )
-        validate_claims(result.claims, ids)
-        return result
-
-    subanalyses = []
-    for topic in state["plan"]["subtopics"]:
-        result = await ask(prompts.SUBTOPIC, {"subtopic": topic})
-        subanalyses.append({"subtopic": topic, **result.model_dump()})
-    state["subanalyses"] = subanalyses
-    # 已有逐篇复核过的原文，此处只补充书目信息，避免重复传入全部长摘要。
+    # 各子问题共享同一份原文证据，合并在一轮完成，避免重复传输和逐题串行生成。
     papers = [
         {key: p.get(key) for key in ("id", "title", "source", "year")} for p in state["papers"]
     ]
-    return await ask(prompts.SYNTHESIZE, {"papers": papers, "analyses": subanalyses})
+    ctx.check()
+    result = await ctx.model.json(
+        "analyse",
+        prompts.SYNTHESIZE,
+        {
+            "topic": ctx.request.topic,
+            "focus": ctx.request.focus,
+            "subtopics": state["plan"]["subtopics"],
+            "papers": papers,
+            "evidence": evidence,
+        },
+        Analysis,
+        validator=lambda result: validate_claims(result.claims, ids),
+    )
+    validate_claims(result.claims, ids)
+    return result
 
 
 async def analyse(state: GraphState, ctx: AgentContext) -> None:

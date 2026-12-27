@@ -2,6 +2,7 @@
 
 import json
 
+import pymupdf
 import pytest
 
 from litresearch.workbench.model import ModelClient
@@ -11,7 +12,22 @@ from litresearch.workbench.store import Store
 
 
 @pytest.fixture
-def research_services(monkeypatch, tmp_path):
+def pdf_server(monkeypatch):
+    """模拟下载地址，后续题名校验、PDF 解析、落盘以及引文核验均走真实路径。"""
+
+    async def download(url, destination):
+        title = url.rsplit("/", 1)[1]
+        with pymupdf.open() as doc:
+            doc.new_page().insert_text(
+                (32, 48), title + "\nA reproducible passage about evidence retrieval."
+            )
+            doc.save(str(destination))
+
+    monkeypatch.setattr("litresearch.workbench.reading.download", download)
+
+
+@pytest.fixture
+def research_services(monkeypatch, tmp_path, pdf_server):
     settings = Settings()
     settings.providers["default"].model = "test-model"
     Store(tmp_path).save_settings(settings)
@@ -20,7 +36,8 @@ def research_services(monkeypatch, tmp_path):
         papers = [
             Paper(
                 id=f"{i:016x}",
-                title=f"证据定位与验证方法研究{i}",
+                title=f"Evidence retrieval {i}",
+                pdf_url=f"https://example.org/Evidence retrieval {i}",
                 year=2024,
                 source="arxiv",
                 abstract=f"材料{i}通过保留论文原文来研究证据定位。",

@@ -60,7 +60,7 @@ async def reply(store, session_id, task_id, message_id, question, lookup_only=Fa
             ]
         client = ModelClient(
             Settings() if local else store.settings(),
-            Request(topic="会话追问", token_budget=320000, max_calls=6),
+            Request(topic="会话追问"),
             emit,
             usage=usage,
             system=CHAT_SYSTEM

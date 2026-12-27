@@ -1,8 +1,28 @@
 """可离线阅读和打印的成品报告，不加载外部脚本或样式。"""
 
 import html
+import re
+from tempfile import TemporaryFile
+from zipfile import ZipFile
 
 from markdown_it import MarkdownIt
+
+
+def pdf_filename(paper):
+    title = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", paper.get("title", ""))
+    stem = re.sub(r"\.pdf$", "", title, flags=re.I).strip(" .")[:100]
+    return f"{stem or paper['id']}.pdf"
+
+
+def source_archive(sources):
+    """按文献库顺序编号。同名不覆盖，避免在内存中拼接多篇 PDF。"""
+    with TemporaryFile() as stream:
+        with ZipFile(stream, "w") as archive:
+            for number, (path, paper) in enumerate(sources, 1):
+                archive.write(path, f"{number:02d} - {pdf_filename(paper)}")
+        stream.seek(0)
+        while chunk := stream.read(1024 * 256):
+            yield chunk
 
 
 def report_html(title, markdown):

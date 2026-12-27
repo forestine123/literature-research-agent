@@ -1,15 +1,19 @@
 """文本 PDF 按物理页分块；保留可恢复中间文件。"""
 
 import asyncio
+import hashlib
 import ipaddress
 import re
 import socket
+import unicodedata
 from urllib.parse import urljoin, urlsplit
 
 import httpx
 import pymupdf
 
+from .arxiv import arxiv_id
 from .schemas import Block, Reading
+from .sources import normal_doi
 
 MAX_BYTES = 30 * 1024 * 1024
 
@@ -110,34 +114,94 @@ def parse_pdf(path, paper_id):
     return reading, "\n".join(markdown)
 
 
+def matches_title(title, reading):
+    """要求题录标题出现在 PDF 前两页，容忍换行、连字符、连字与大小写差异。"""
+
+    def normalized(text):
+        return "".join(c for c in unicodedata.normalize("NFKC", text).casefold() if c.isalnum())
+
+    expected = normalized(title)
+    pages = " ".join(b.text for b in reading.blocks if b.page and b.page <= 2)
+    return bool(expected and expected in normalized(pages))
+
+
+def pdf_urls(paper):
+    """优先使用题录中的开放 PDF，另可由可信的 arXiv 链接或 DOI 找回原文。"""
+    if paper.pdf_url:
+        yield paper.pdf_url
+    identifier = arxiv_id(paper.url) or arxiv_id(paper.pdf_url)
+    doi = normal_doi(paper.doi)
+    if not identifier and doi.startswith("10.48550/arxiv."):
+        identifier = arxiv_id("https://arxiv.org/abs/" + doi.removeprefix("10.48550/arxiv."))
+    if identifier:
+        canonical = "https://arxiv.org/pdf/" + identifier
+        if canonical != paper.pdf_url:
+            yield canonical
+
+
+def pdf_digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def read_verified_pdf(path, paper):
+    with path.open("rb") as stream:
+        if stream.read(5) != b"%PDF-":
+            raise ValueError("文件不是 PDF")
+    result, markdown = parse_pdf(path, paper.id)
+    if not paper.local_file:
+        if not matches_title(paper.title, result):
+            raise ValueError("PDF 前两页与题录标题不匹配")
+        if result.pages == 1:
+
+            def compact(text):
+                return "".join(text.casefold().split())
+
+            content = compact("".join(b.text for b in result.blocks))
+            if content in {compact(paper.title), compact(paper.title + paper.abstract)}:
+                raise ValueError("PDF 仅含题录或摘要")
+    result.pdf_sha256 = pdf_digest(path)
+    return result, markdown
+
+
 async def read_paper(paper, folder, uploads, required=False):
+    """只保留可打开且身份通过校验的 PDF。摘要仅供相关性筛选。"""
     folder.mkdir(parents=True, exist_ok=True)
     cached = folder / f"{paper.id}.json"
-    if cached.exists():
-        result = Reading.model_validate_json(cached.read_text(encoding="utf-8"))
-        if not required or result.level == "fulltext":
-            return result
-    pdf_path = folder / f"{paper.id}.pdf"
-    warnings = []
-    try:
-        if paper.local_file:
-            pdf_path = uploads / paper.local_file
-        elif not pdf_path.exists():
-            if not paper.pdf_url:
-                raise ValueError("来源未提供可下载全文")
-            await download(paper.pdf_url, pdf_path)
-        result, markdown = await asyncio.to_thread(parse_pdf, pdf_path, paper.id)
-        (folder / f"{paper.id}.md").write_text(markdown, encoding="utf-8")
-    except (httpx.HTTPError, ValueError, OSError, RuntimeError) as exc:
-        reason = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
-        if required:
-            raise ValueError(f"全文处理暂停：{reason}；中间文件已保留，可修复网络后恢复") from None
-        warnings.append(f"全文不可用：{reason}；仅使用摘要")
+    pdf_path = uploads / paper.local_file if paper.local_file else folder / f"{paper.id}.pdf"
+    # 重新解析已落盘的 PDF，不把旧摘要缓存或缺少原件的 JSON 当作全文。
+    attempts = [None] if paper.local_file or pdf_path.exists() else []
+    if not paper.local_file:
+        attempts.extend(pdf_urls(paper))
+    reasons = []
+    for url in attempts:
+        candidate = pdf_path.with_suffix(".candidate") if url else pdf_path
+        try:
+            if url:
+                await download(url, candidate)
+            result, markdown = await asyncio.to_thread(read_verified_pdf, candidate, paper)
+            if url:
+                candidate.replace(pdf_path)
+            (folder / f"{paper.id}.md").write_text(markdown, encoding="utf-8")
+            break
+        except (httpx.HTTPError, ValueError, OSError, RuntimeError) as exc:
+            if isinstance(exc, httpx.HTTPStatusError):
+                reason = f"HTTP {exc.response.status_code}"
+            else:
+                reason = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
+            reasons.append(reason)
+        finally:
+            if url:
+                candidate.unlink(missing_ok=True)
+    else:
+        reason = "、".join(dict.fromkeys(reasons)) or "来源未提供可下载全文"
+        if required or paper.local_file:
+            raise ValueError(f"全文处理暂停：《{paper.title}》{reason}，请修复后恢复或更换 PDF")
         result = Reading(
             paper_id=paper.id,
-            level="abstract" if paper.abstract else "unavailable",
-            blocks=[Block(id="abstract", text=paper.abstract)] if paper.abstract else [],
-            warnings=warnings,
+            level="unavailable",
+            blocks=[],
+            warnings=[f"全文不可用：{reason}"],
         )
     cached.write_text(result.model_dump_json(indent=2), encoding="utf-8")
     return result

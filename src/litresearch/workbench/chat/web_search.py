@@ -1,4 +1,4 @@
-"""DeepSeek Search API。只将检索词交给搜索端点，返回项供选题阶段引用。"""
+"""DeepSeek Search API。只将检索词交给搜索端点，选题可引用网页，正式调研只使用回查核验后的学术题录。"""
 
 from urllib.parse import urlsplit
 
@@ -34,7 +34,7 @@ def search_provider(settings: Settings) -> Provider | None:
     return None
 
 
-def clean_results(data: dict) -> list[dict]:
+def clean_results(data: dict, limit: int = 6) -> list[dict]:
     if not isinstance(data, dict) or not isinstance(data.get("results"), list):
         raise ModelError("DeepSeek 搜索返回格式异常，请稍后重试。")
     sources, seen = [], set()
@@ -72,14 +72,16 @@ def clean_results(data: dict) -> list[dict]:
                 "summary": summary.strip()[:900],
             }
         )
-        if len(sources) == 6:
+        if len(sources) == limit:
             break
     if not sources:
         raise ModelError("没有检索到可用网页。")
     return sources
 
 
-async def search_web(provider: Provider, query: str, transport=None) -> list[dict]:
+async def search_web(
+    provider: Provider, query: str, transport=None, *, limit: int = 6
+) -> list[dict]:
     if not is_official(provider) or not provider.api_key:
         raise ModelError("请为联网搜索指定 DeepSeek 官方服务。")
     try:
@@ -89,10 +91,15 @@ async def search_web(provider: Provider, query: str, transport=None) -> list[dic
             response = await client.post(
                 SEARCH_URL,
                 headers={"Authorization": "Bearer " + provider.api_key},
-                json={"type": "text", "query": query, "count": 10, "need_content": False},
+                json={
+                    "type": "text",
+                    "query": query,
+                    "count": max(10, limit),
+                    "need_content": False,
+                },
             )
             response.raise_for_status()
-            return clean_results(response.json())
+            return clean_results(response.json(), limit)
     except httpx.HTTPStatusError as exc:
         code = exc.response.status_code
         reason = {401: "密钥无效", 402: "余额不足", 403: "无搜索权限", 429: "请求过于频繁"}.get(

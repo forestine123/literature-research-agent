@@ -17,7 +17,7 @@ async def outline(state: GraphState, ctx: AgentContext) -> None:
     bound = {eid for claim in state["analysis"].get("claims", []) for eid in claim["evidence_ids"]}
     evidence = evidence_window(state, bound)
     ids = {e["id"] for e in evidence}
-    section_limit = min(5, max(2, len(state["papers"]) + 1))
+    section_limit = min(4, max(2, len(state["papers"]) + 1))
     result = await ctx.model.json(
         "outline",
         prompts.OUTLINE.format(section_limit=section_limit),

@@ -47,14 +47,14 @@ PLAN = f"""判断最新 content 要求，读取当前表单 form、topic、focus
 action 取值：
 - chat：问候、闲聊、日常求助、接续普通对话、理解知识、写作翻译、编程等无需检索的请求。直接在 answer 中完整作答，changes 为空对象，query 留空，不建议题目。用户提到某个学术概念或说有某种兴趣，并不意味着要改表单。只要没有让你拟题、选题或改动草稿，优先自由对话。
 - edit：直接改设置、指定题目或改已有文字、采用现成候选等，无需再拟题，query 留空。用 answer 简短回应。用户只要求改参数时即使题目为空也直接改。
-- configure：用户要求你做主、帮他完整选好或全部填好。结合方向选择合适的年份范围、文献来源、篇数、是否强制全文、排除词及预算，后续步骤生成并填入题目和关注点。
+- configure：用户要求你做主、帮他完整选好或全部填好。结合方向选择合适的年份范围、文献来源、篇数、是否强制全文及排除词，后续步骤生成并填入题目和关注点。
 - recommend：根据方向拟题、收窄或优化选题。后续步骤自动填入第一推荐题目与关注点。若另有明确参数要求，同时填写 changes。
 - discuss：需要联网查询，或要求只比较/只给建议/不要修改的选题讨论。changes 必须为空对象。
-changes 只填需变更字段，未涉及的字段省略。不要替用户增加未要求的预算。近 N 年以 current_year 为截止年并含当年，起始年是 current_year - N + 1。
+changes 只填需变更字段，未涉及的字段省略。近 N 年以 current_year 为截止年并含当年，起始年是 current_year - N + 1。
 年份可能正在编辑，普通聊天和修改其他字段时忽略空值、倒序或越界，不要提示用户修正。用户要求改时间时直接写入合法年份，允许同一年，1900 ≤ year_from ≤ year_to ≤ current_year。若原范围无效，按要求一并修好两端。用户明确要求的范围不合法且无法确定意图时，用 chat 解释可用范围，不能声称已修改。
 例：“第二个，只查 arXiv，最多8篇”用 edit，candidate=2，changes 只填 sources=["arxiv"] 和 max_papers=8。选已有题时用候选序号，标题和关注点由程序原样复制，不重写。若用户明确要求只改标题或关注点则直接给该字段。
 候选序号按 candidates 顺序从1起，上一轮仅有历史文本时直接取原题。只更新一个字段时不要复制其他旧字段。
-sources 是替换后的完整来源列表。若勾选多个或增删选项，结合现有状态。exclude 为排除词数组。fulltext_required 表示缺少全文时暂停。
+sources 是替换后的完整来源列表。若勾选多个或增删选项，结合现有状态。exclude 为排除词数组。正式调研只使用已核验的 PDF 全文。fulltext_required 为真表示缺少全文时暂停，为假时跳过并补找，不得改用摘要写作。
 form.uploads 是全部可用附件，form.selected_upload_ids 是当前勾选项。changes.upload_ids 必须是附件中准确的 id，只选择，不删文件。sources 仅列在线来源。仅在线用 upload_ids=[]，仅 PDF 用 sources=[]，混合可同时非空。用户说“只选第二份 PDF”时只勾选对应文件并清空 sources。年份和排除词只筛选在线来源。
 max_papers 表示在线检索的篇数，必须是 1 至 {PAPER_LIMIT} 的整数。在线篇数与已勾选的 PDF 合计最多 {PAPER_LIMIT} 篇。用户要求总计 N 篇时扣除勾选的 PDF 数量再填写在线篇数。仅 PDF 时不用填写在线篇数。普通聊天和修改其他参数时忽略尚未填完或越界的篇数，用户要求调整时按意愿直接填入。用户明确要求超限时用 chat 说明可用篇数，不要擅自取消用户所选资料或声称已经修改。
 只有 web_search 可用且需要查找资料、评估选题或用户要求搜索时才填 query，一条独立且可用于学术检索的短语。不能包含密钥、姓名、文件名、对话记录。其他情况留空。"""
@@ -172,7 +172,7 @@ def build_topic_graph():
 async def discuss(settings: Settings, value: TopicInput, live=None) -> dict:
     model = ModelClient(
         settings,
-        Request(topic="论文选题", max_calls=8, token_budget=400000),
+        Request(topic="论文选题"),
         lambda *args: None,
         system=SYSTEM + datetime.now().astimezone().strftime("\n本机时间 %Y-%m-%d %H:%M %z"),
         live=live,

@@ -18,7 +18,7 @@ export function stageTimes(events: StageEvent[], status: string, now: number) {
       start = at;
     } else if (e.kind === "interrupted") end(last);
     else if (
-      ["supplement", "cancelled", "failed", "completed"].includes(e.kind) ||
+      ["supplement", "paused", "cancelled", "failed", "completed"].includes(e.kind) ||
       (e.kind === "checkpoint" && e.message === "阶段完成")
     )
       end(at);

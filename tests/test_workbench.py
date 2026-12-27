@@ -8,7 +8,7 @@ from fastapi.testclient import TestClient
 
 from litresearch.workbench.api import create_app
 from litresearch.workbench.engine import Engine, original_quote, validate_claims, verified_findings
-from litresearch.workbench.model import BudgetError, ModelClient, ModelError
+from litresearch.workbench.model import ModelClient, ModelError
 from litresearch.workbench.reading import parse_pdf
 from litresearch.workbench.schemas import (
     STAGES,
@@ -111,6 +111,7 @@ def test_protocols_and_usage(backend):
     def handler(req):
         body = json.loads(req.content)
         assert body["model"] == "model-test"
+        assert body["max_completion_tokens" if backend == "openai" else "max_tokens"] == 32768
         if backend.startswith("anthropic"):
             assert req.headers["x-api-key"] == "secret"
             assert body["system"] and req.url.path == "/v1/messages"
@@ -131,16 +132,49 @@ def test_protocols_and_usage(backend):
         )
 
     settings = Settings(
-        providers={"default": Provider(backend=backend, api_key="secret", model="model-test")}
+        providers={
+            "default": Provider(
+                backend=backend, api_key="secret", model="model-test", max_output_tokens=32768
+            )
+        }
     )
     model = ModelClient(
         settings, Request(topic="测试主题"), lambda *a: None, transport=httpx.MockTransport(handler)
     )
     assert run(model.json("search", "probe", {}, Probe)).ok
-    assert model.usage["search"]["budget_tokens"] == 25
+    assert model.usage["search"]["input_tokens"] + model.usage["search"]["output_tokens"] == 25
 
 
-def test_model_format_retry_and_budget():
+def test_legacy_budget_ignored_even_after_many_calls():
+    settings = Settings(providers={"default": Provider(model="model", max_output_tokens=65536)})
+
+    def respond(req):
+        assert json.loads(req.content)["max_tokens"] == 65536
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": '{"ok":true}'}}],
+                "usage": {"prompt_tokens": 20, "completion_tokens": 2},
+            },
+        )
+
+    model = ModelClient(
+        settings,
+        Request(topic="旧项目恢复", token_budget=1000, max_calls=5),
+        lambda *a: None,
+        usage={"read": {"calls": 500, "budget_tokens": 10000000}},
+        transport=httpx.MockTransport(respond),
+    )
+    assert run(model.json("search", "probe", {}, Probe)).ok
+    assert settings.providers["default"].max_output_tokens == 65536
+    assert model.usage["search"]["output_tokens"] == 2
+    assert (
+        "max_calls" not in model.request.model_dump()
+        and "token_budget" not in model.request.model_dump()
+    )
+
+
+def test_model_format_retry():
     count = 0
 
     def handler(req):
@@ -160,15 +194,6 @@ def test_model_format_retry_and_budget():
     )
     assert run(model.json("search", "probe", {}, Probe)).ok
     assert count == 2 and model.usage["search"]["calls"] == 2
-    low = ModelClient(
-        settings,
-        Request(topic="预算不足", token_budget=1000),
-        lambda *a: None,
-        transport=httpx.MockTransport(handler),
-    )
-    with pytest.raises(BudgetError):
-        run(low.json("search", "probe", {}, Probe))
-    assert count == 2
 
 
 def test_auth_error_not_retried_and_redacted():
@@ -331,7 +356,9 @@ def test_cancel_keeps_checkpoint_and_resume_completes(tmp_path, research_service
 
 
 @pytest.mark.parametrize("supplement_from", ["analyse", "write"])
-def test_live_contract_pipeline_with_bounded_supplement_and_audit(tmp_path, supplement_from):
+def test_live_contract_pipeline_with_bounded_supplement_and_audit(
+    tmp_path, supplement_from, pdf_server
+):
     """仅模拟模型/来源；验证真实模式控制分支，不作真实 API 质量证据。"""
     from litresearch.workbench.schemas import (
         Analysis,
@@ -413,7 +440,8 @@ def test_live_contract_pipeline_with_bounded_supplement_and_audit(tmp_path, supp
             self.calls += 1
             return [
                 Paper(
-                    id=f"paper-{self.calls}",
+                    id=f"{self.calls:016x}",
+                    pdf_url=f"https://example.org/Evidence {self.calls}",
                     title=f"Evidence {self.calls}",
                     source="mock",
                     year=2024,
@@ -522,3 +550,37 @@ def test_frontmatter_rejects_unsupported_editorial_claims(tmp_path):
     run(engine.write_frontmatter())
     assert "frontmatter" not in engine.state
     assert any("未通过" in warning for warning in engine.state["warnings"])
+    assert store.last_frontmatter_issues(tid) == ["原文不支持此总结"]
+
+
+def test_frontmatter_resume_limits_review_to_asserted_references(tmp_path):
+    from litresearch.workbench.schemas import FrontMatter, Review
+
+    class Revision:
+        async def json(self, stage, instruction, data, schema, validator=None):
+            ids = [e["id"] for e in data["evidence"]]
+            if schema is FrontMatter:
+                assert ids == ["E-1", "E-2"]
+                assert data["revision_issues"] == ["收窄结论范围"]
+                claim = Claim(text="本研究样本中的结果", evidence_ids=["E-2"])
+                return FrontMatter(
+                    abstract=claim,
+                    keywords=["证据", "对比", "研究"],
+                    introduction=[claim],
+                    conclusion=[claim],
+                )
+            assert schema is Review and ids == ["E-2"]
+            return Review(approved=True)
+
+    store = Store(tmp_path)
+    tid = store.create(Request(topic="修订总结"))
+    state = {
+        "evidence": [{"id": f"E-{i}"} for i in range(1, 4)],
+        "sections": [{"paragraphs": [{"evidence_ids": ["E-1", "E-2"]}]}],
+    }
+    store.checkpoint(tid, state, "write")
+    store.event(tid, "review", "write", "首尾审查", {"approved": False, "issues": ["收窄结论范围"]})
+    engine = Engine(store, tid, model=Revision())
+    run(engine.write_frontmatter())
+    assert engine.state["frontmatter"]["abstract"]["evidence_ids"] == ["E-2"]
+    assert not engine.state["frontmatter_issues"] and not store.last_frontmatter_issues(tid)
