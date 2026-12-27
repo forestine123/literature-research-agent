@@ -3,6 +3,7 @@
 import asyncio
 import io
 import json
+from urllib.parse import unquote
 from zipfile import ZipFile
 
 import httpx
@@ -305,6 +306,7 @@ def test_graph_replaces_rejected_and_missing_pdfs_and_exports_only_verified(
             .startswith("attachment")
         )
         archive = client.get(path + "/export/sources").raise_for_status()
+        assert unquote(archive.headers["Content-Disposition"]).endswith("模型压缩-参考文献.zip")
         with ZipFile(io.BytesIO(archive.content)) as batch:
             assert len(batch.namelist()) == 2
             for name in batch.namelist():

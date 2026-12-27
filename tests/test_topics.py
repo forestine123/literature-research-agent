@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from urllib.parse import unquote
 
 import httpx
 import pytest
@@ -352,7 +353,8 @@ def test_preview_only_existing_uploaded_pdf_and_preserve_size(tmp_path):
         url = f"/api/uploads/{item['id']}/pdf"
         preview = client.get(url)
         assert preview.content == content and preview.headers["Content-Type"] == "application/pdf"
-        assert preview.headers["Content-Disposition"] == "inline"
+        disposition = unquote(preview.headers["Content-Disposition"])
+        assert disposition.startswith("inline;") and disposition.endswith("研究资料.pdf")
         assert client.get(url, headers={"Range": "bytes=0-4"}).content == b"%PDF-"
         assert client.get("/api/uploads/missing/pdf").status_code == 404
         assert client.get("/api/uploads/" + "a" * 32 + "/pdf").status_code == 404
