@@ -4,7 +4,7 @@
 
 ## 已实现的系统
 
-1. **SearchAgent**：模型生成关键词与子主题；arXiv、OpenAlex、Semantic Scholar 三个连接器按来源并发、同源串行；年份、排除词、来源与数量筛选；DOI/规范化标题去重；来源合并与关键词相关性排序。arXiv 空结果时进行一次显式记录的宽化查询。
+1. **SearchAgent**：模型生成关键词与子主题；arXiv、OpenAlex、Semantic Scholar 三个连接器按来源并发、同源串行；年份、排除词、来源与数量筛选；DOI/规范化标题去重；来源合并与关键词相关性排序。arXiv 结果不足且查询可缩短时进行一次显式记录的宽化查询。
 2. **ReadAgent**：摘要相关性筛选；PDF 下载、大小限制、物理页提取、页内合并分块、可定位 Markdown；原文支持的信息提取；Chroma 持久化索引。读取不到全文时允许摘要降级，也可选择“必须全文”使任务暂停等待修复。
 3. **AnalyseAgent**：先按维度选择每篇最多20条证据并复核结论和原文，再按子主题提炼证据并进行全局综合；结论绑定证据，缺失信息与补检索查询分别存储。只有尚有论文容量、轮次预算且不是固定上传任务时追加在线检索。
 4. **WritingOutlineAgent / WritingAgent**：大纲映射证据；逐节写作，每段有证据 ID；模型审查后最多两轮修订，两轮修订后仍有问题时移除审查明确定位的段落并保留说明；若本节全部不受支持且仍有论文容量和轮次预算，则生成补检索计划并返回检索阶段；否则保存已完成章节并失败退出。无法定位问题段落时也保留检查点并报错。
@@ -52,13 +52,20 @@ DeepSeek 使用 OpenAI 兼容接口。真实验收从其 `/models` 获取可用�
 
 ## 开发结构
 
+图、状态、工具与五个节点的逐步讲解及演示入口见 [Agent 源码讲解](agent-guide.md)。下表中的后端相对路径位于 `src/litresearch/workbench/`。
+
 | 文件 | 职责 |
 |---|---|
 | `src/litresearch/workbench/schemas.py` | 请求、Provider、论文、证据和模型输出契约 |
 | `model.py` | 协议适配、结构检查、重试、回退、预算 |
 | `sources.py` | 三源连接器、筛选与去重 |
 | `reading.py` / `vectors.py` | PDF、按页分块、向量索引 |
-| `engine.py` | 五阶段图、证据校验、检查点、报告 |
+| `engine.py` | 单任务运行上下文、恢复、停止、最终存档 |
+| `agent/graph.py`、`agent/state.py`、`agent/context.py` | LangGraph 拓扑、状态、补检索条件及运行时接口 |
+| `agent/nodes/{search,read,analyse,outline,write}.py` | 五个节点各自的业务流程 |
+| `agent/tools.py` | 检索、PDF、索引和片段检索的调用入口与事件 |
+| `agent/evidence.py`、`agent/report.py` | 证据核验、引用约束与 Markdown 渲染 |
+| `prompts.py`、`conversation.py` | 阶段指令与独立的会话追问 |
 | `store.py` | SQLite、事件回放、任务领取与对账 |
 | `api.py` | REST、SSE、上传、配置、静态前端 |
 | `frontend/src/App.vue` | Vue 3 工作台 |

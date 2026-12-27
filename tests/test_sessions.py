@@ -45,8 +45,10 @@ def test_chat_context_and_citation_validation(tmp_path, monkeypatch):
         assert context["history"][-1]["content"] == "之前的回答"
         assert context["question"] == "继续解释"
         with pytest.raises(ValueError):
-            validator(ChatAnswer(answer="虚构", evidence_ids=["missing"]))
-        result = ChatAnswer(answer="基于原文解释", evidence_ids=["e1"])
+            validator(ChatAnswer(answer="虚构", uses_paper_facts=True, evidence_ids=["missing"]))
+        with pytest.raises(ValueError):
+            validator(ChatAnswer(answer="论文得出了结果", uses_paper_facts=True, evidence_ids=[]))
+        result = ChatAnswer(answer="基于原文解释", uses_paper_facts=True, evidence_ids=["e1"])
         validator(result)
         return result
 
@@ -77,3 +79,82 @@ def test_session_api_isolation_and_pdf(tmp_path):
         )
         assert client.get(f"/api/tasks/{first}/papers/{paper}/pdf").content.startswith(b"%PDF")
         assert client.get(f"/api/tasks/{second}/papers/{paper}/pdf").status_code == 404
+
+
+def test_chat_context_includes_report_and_prioritizes_relevant_evidence():
+    task = {
+        "id": "t",
+        "topic": "研究",
+        "status": "completed",
+        "request": {"focus": "比较"},
+        "state": {
+            "papers": [{"id": "p", "title": "Face4RAG"}],
+            "report": "## 摘要\n\n报告摘要\n\n## 逻辑谬误\n\n解释评估逻辑\n\n## 证据索引\n\n不应重复塞入对话",
+            "evidence": [
+                {"id": "huge", "quote": "x" * 51000},
+                {"id": "e1", "paper_id": "p", "claim": "逻辑谬误", "quote": "真实原文"},
+            ],
+        },
+    }
+    ctx = conversation_context(task, [], "Face4RAG 的逻辑谬误是什么意思？")
+    assert ctx["evidence"][0]["id"] == "e1"
+    assert ctx["report_available"] is True
+    assert ctx["report_sections"][0]["title"] == "逻辑谬误"
+    assert ctx["coverage"]["total_evidence"] == 2
+    assert "证据索引" not in ctx["report_outline"]
+    assert sum(len(s["text"]) for s in ctx["report_sections"]) <= 18000
+
+
+def test_chat_uses_separate_voice_with_existing_model_config():
+    import json
+
+    import httpx
+
+    from litresearch.workbench.conversation import CHAT_SYSTEM
+    from litresearch.workbench.schemas import Settings
+
+    def handler(request):
+        body = json.loads(request.content)
+        assert body["messages"][0]["content"] == CHAT_SYSTEM
+        payload = json.loads(body["messages"][1]["content"])
+        assert "统一比较多篇论文" not in payload["task"]
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": '{"answer":"我们可以先聊聊你最困惑的地方。","uses_paper_facts":false,"evidence_ids":[]}'
+                        }
+                    }
+                ],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 10},
+            },
+        )
+
+    settings = Settings()
+    settings.providers["default"].model = "test-model"
+    model = ModelClient(
+        settings,
+        Request(topic="聊天验证"),
+        lambda *a: None,
+        transport=httpx.MockTransport(handler),
+        system=CHAT_SYSTEM,
+    )
+    assert asyncio.run(model.json("chat", "自然聊研究", {}, ChatAnswer)).answer
+
+
+def test_stop_chat_releases_session(tmp_path, monkeypatch):
+    async def slow_reply(*args,**kwargs):
+        await asyncio.sleep(60)
+
+    monkeypatch.setattr("litresearch.workbench.api.reply", slow_reply)
+    store = Store(tmp_path)
+    tid = store.create(Request(topic="停止对话", mode="live"))
+    with TestClient(create_app(tmp_path)) as client:
+        payload = {"task_id": tid, "content": "你好"}
+        assert client.post(f"/api/sessions/{tid}/messages", json=payload).status_code == 202
+        assert client.post(f"/api/sessions/{tid}/messages/cancel").status_code == 200
+        assert store.session(tid)["messages"][-1]["status"] == "cancelled"
+        assert client.post(f"/api/sessions/{tid}/messages", json=payload).status_code == 202
+        client.post(f"/api/sessions/{tid}/messages/cancel")

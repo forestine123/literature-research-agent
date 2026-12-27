@@ -31,7 +31,7 @@ class PaperRecord(Record):
     title: str = Field(min_length=1)
     source: str = Field(min_length=1)
     doi: str | None = None
-    content_level: Literal["synthetic", "abstract", "fulltext", "unavailable"]
+    content_level: Literal["abstract", "fulltext", "unavailable"]
 
 
 class TextBlock(Record):
@@ -63,7 +63,6 @@ class Finding(Record):
 
 class ResearchReport(Record):
     topic: str
-    mode: Literal["demo", "live"]
     papers: list[PaperRecord]
     findings: list[Finding]
     warnings: list[str]

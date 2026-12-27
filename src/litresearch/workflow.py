@@ -1,6 +1,6 @@
 """带检索轮次上限的LangGraph基础流程。"""
 
-from typing import Literal, TypedDict
+from typing import TypedDict
 
 from langgraph.graph import END, START, StateGraph
 
@@ -142,8 +142,6 @@ def run_research(
     request: ResearchRequest,
     model: ModelPort,
     literature: LiteraturePort,
-    *,
-    mode: Literal["demo", "live"],
 ) -> ResearchReport:
     result = build_workflow(model, literature).invoke(
         {
@@ -158,7 +156,6 @@ def run_research(
     )
     return ResearchReport(
         topic=request.topic,
-        mode=mode,
         papers=result["papers"],
         findings=result["findings"],
         warnings=result["warnings"],

@@ -14,12 +14,9 @@ async def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--topic", default="Retrieval augmented generation factuality evaluation")
     parser.add_argument("--count", type=int, default=3)
-    parser.add_argument("--mode", choices=["live", "demo"], default="live")
     args = parser.parse_args()
     store = Store(Path("data"))
-    request = Request(
-        topic=args.topic, mode=args.mode, sources=["arxiv"], max_papers=args.count, max_rounds=1
-    )
+    request = Request(topic=args.topic, sources=["arxiv"], max_papers=args.count, max_rounds=1)
     task_id = store.create(request)
     store.claim(task_id)
     print("TASK", task_id, flush=True)

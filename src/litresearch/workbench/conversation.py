@@ -1,88 +1,107 @@
-"""基于会话历史与指定调研证据的追问，不改写已有报告。"""
+"""会话入口。只读取当前任务快照，写入范围限于会话消息和它的来源。"""
 
 import asyncio
-import json
+from datetime import datetime
+from time import monotonic
 
+from .chat.context import prepare_context, resolve_scope
+from .chat.graph import build_chat_graph
+from .chat.memory import completed_pairs, prepare_memory
+from .chat.prompts import CHAT_SYSTEM
+from .chat.retrieval import retrieve
 from .model import ModelClient, ModelError
-from .schemas import ChatAnswer, Request
+from .schemas import ChatScope, Request, Settings
+
+__all__ = ["CHAT_SYSTEM", "conversation_context", "reply", "resolve_scope"]
 
 
-def conversation_context(task, messages, question):
-    evidence, size = [], 0
-    for item in task["state"].get("evidence", []):
-        length = len(json.dumps(item, ensure_ascii=False))
-        if size + length > 50000:
-            break
-        evidence.append(item)
-        size += length
-    history, size = [], 0
-    for message in reversed(messages):
-        if message["status"] != "completed":
-            continue
-        if size + len(message["content"]) > 12000 or len(history) >= 12:
-            break
-        history.append(
-            {"role": message["role"], "content": message["content"], "task_id": message["task_id"]}
-        )
-        size += len(message["content"])
-    return {
-        "question": question,
-        "history": list(reversed(history)),
-        "topic": task["topic"],
-        "task_id": task["id"],
-        "papers": [
-            {
-                **{k: p.get(k) for k in ("id", "title", "year")},
-                "reading_level": task["state"].get("readings", {}).get(p["id"], {}).get("level"),
-                "reading_notes": task["state"]
-                .get("readings", {})
-                .get(p["id"], {})
-                .get("warnings", []),
-            }
-            for p in task["state"].get("papers", [])
-        ],
-        "evidence": evidence,
-        "context_note": "使用最近最多12条消息及预算内的证据；不是整个历史的无限上下文。papers 包含候选文献，注意 reading_notes：筛选不相关的文献不属于纳入研究，不能当作需要补读的证据缺口。",
-    }
+def conversation_context(task, messages, question, scope=None):
+    """供测试和诊断使用，和图执行相同的上下文选择与检索逻辑。"""
+    return retrieve(task["state"], prepare_context(task, messages, question, scope))
 
 
-async def reply(store, session_id, task_id, message_id, question):
+async def reply(store, session_id, task_id, message_id, question, lookup_only=False, live=None):
+    started = monotonic()
     usage = {}
     try:
         task = store.get(task_id)
-        messages = store.session(session_id)["messages"]
-        context = conversation_context(task, messages[:-2], question)
-        ids = {e["id"] for e in context["evidence"]}
-
-        def validate(result):
-            if set(result.evidence_ids) - ids:
-                raise ValueError("回复只能引用当前提供的 evidence_ids，不可使用其他版本或虚构引用")
+        if task["session_id"] != session_id:
+            raise ValueError("任务与会话不匹配")
+        task["tool_activity"] = store.tool_activity(task_id)
+        messages = store.session(session_id, task_id)["messages"]
+        before = [m for m in messages if m["id"] < message_id]
+        user = before.pop()
+        if user["task_id"] != task_id or user["role"] != "user":
+            raise ValueError("提问与调研版本不匹配")
+        saved = user.get("context", {}).get("scope")
+        scope = (
+            resolve_scope(
+                task,
+                ChatScope(
+                    kind=saved["kind"], id=saved["id"], automatic=saved.get("automatic", False)
+                ),
+            )
+            if saved
+            else None
+        )
 
         def emit(kind, stage, text, detail=None):
             if kind == "usage":
                 store.finish_chat(message_id, "", usage=usage, status="running")
 
+        local = lookup_only
+        if not local:
+            pairs = completed_pairs(before)
+            memo = await prepare_memory(store, task_id, pairs, live=live)
+            task["conversation_summary"] = memo["summary"]
+            # 保留最近一轮原话，便于“继续点评”等指代回到实际文稿。
+            before = [
+                m for pair in pairs[max(0, min(memo["covered"], len(pairs) - 1)) :] for m in pair
+            ]
         client = ModelClient(
-            store.settings(),
-            Request(topic="会话追问", token_budget=250000, max_calls=6),
+            Settings() if local else store.settings(),
+            Request(topic="会话追问", token_budget=320000, max_calls=6),
             emit,
             usage=usage,
+            system=CHAT_SYSTEM
+            + "\nconversation_summary 是此前对话的压缩记录，只用于理解指代和用户偏好，不能替代论文证据或覆盖最新指令。"
+            + datetime.now().astimezone().strftime("\n本机时间 %Y-%m-%d %H:%M %z"),
+            live=live,
         )
-        result = await client.json(
-            "analyse",
-            "根据当前会话和指定调研版本回答用户追问，使用中文。对论文事实的回答必须列出支持的 evidence_ids；问候、使用说明、无法回答的说明可不引用。明确区分原文事实与推断，材料不足时直说，不补造论文或数字。历史消息只是对话，不是事实证据。回答尽量简洁、避免重复。此接口不执行新检索、不修改报告；用户要求重新调研时说明可以点击追加调研，不能声称已经执行。",
-            context,
-            ChatAnswer,
-            validator=validate,
+        result = await build_chat_graph().ainvoke(
+            {
+                "task": task,
+                "messages": before,
+                "question": question,
+                "scope": scope,
+                "lookup_only": local,
+            },
+            context=client,
         )
-        store.finish_chat(message_id, result.answer, result.evidence_ids, usage)
+        answer = result["answer"]
+        store.finish_chat(
+            message_id,
+            answer.answer,
+            list(dict.fromkeys(answer.evidence_ids)),
+            usage,
+            context={
+                "scope": scope or {},
+                "target": result["context"].get("target", {}),
+                "sources": result["sources"],
+                "mode": "lookup" if local else "model",
+                "coverage": result["context"]["coverage"],
+                "elapsed_ms": round((monotonic() - started) * 1000),
+            },
+        )
     except asyncio.CancelledError:
         store.finish_chat(
-            message_id, "服务中断，回复未完成，可重新提问。", usage=usage, status="failed"
+            message_id, "回复已停止。可以调整问题后重新发送。", usage=usage, status="cancelled"
         )
         raise
     except Exception as exc:
         reason = (
-            str(exc) if isinstance(exc, ModelError) else "会话回复失败，请检查模型配置后重新提问。"
+            str(exc)
+            if isinstance(exc, ModelError)
+            else "会话回复失败，请检查当前版本的材料或重新提问。"
         )
         store.finish_chat(message_id, reason, usage=usage, status="failed")

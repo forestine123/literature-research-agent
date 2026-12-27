@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
+from .runtime_log import label, log
 from .schemas import Settings
 
 
@@ -25,6 +26,19 @@ class Store:
         with self.connect() as db:
             db.executescript("""
                 PRAGMA journal_mode=WAL;
+                CREATE TABLE IF NOT EXISTS project_drafts (
+                    id TEXT PRIMARY KEY, state TEXT NOT NULL DEFAULT '{}',
+                    dirty INTEGER NOT NULL DEFAULT 0, named INTEGER NOT NULL DEFAULT 0,
+                    revision INTEGER NOT NULL DEFAULT 0);
+                CREATE TABLE IF NOT EXISTS draft_parents (
+                    draft_id TEXT PRIMARY KEY, parent_id TEXT NOT NULL UNIQUE);
+                CREATE TABLE IF NOT EXISTS draft_replies (
+                    id TEXT PRIMARY KEY, token TEXT NOT NULL, request TEXT NOT NULL,
+                    created TEXT NOT NULL, result TEXT);
+                CREATE TABLE IF NOT EXISTS chat_summaries (
+                    task_id TEXT PRIMARY KEY, covered INTEGER NOT NULL, summary TEXT NOT NULL, updated TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS project_trash (
+                    id TEXT PRIMARY KEY, deleted_at TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS tasks (
                     id TEXT PRIMARY KEY, topic TEXT, request TEXT, state TEXT,
                     status TEXT, stage TEXT, error TEXT, created TEXT, updated TEXT);
@@ -43,6 +57,8 @@ class Store:
                     task_id TEXT NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL,
                     evidence_ids TEXT NOT NULL DEFAULT '[]', status TEXT NOT NULL,
                     usage TEXT NOT NULL DEFAULT '{}', created TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS message_context (
+                    message_id INTEGER PRIMARY KEY, value TEXT NOT NULL);
                 CREATE UNIQUE INDEX IF NOT EXISTS active_chat ON messages(session_id)
                     WHERE role='assistant' AND status='running';
                 INSERT OR IGNORE INTO sessions
@@ -55,6 +71,15 @@ class Store:
         db = sqlite3.connect(self.path, timeout=15)
         db.row_factory = sqlite3.Row
         return db
+
+    def latest_usage(self, task_id):
+        """预算事件可能晚于最近的阶段检查点，只取最后一条。"""
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT detail FROM events WHERE task_id=? AND kind='usage' ORDER BY id DESC LIMIT 1",
+                (task_id,),
+            ).fetchone()
+        return json.loads(row[0]) if row else None
 
     def settings(self):
         with self.connect() as db:
@@ -73,12 +98,36 @@ class Store:
             data[key] = "********" if data[key] else ""
         return data
 
-    def create(self, request):
-        task_id = uuid4().hex
+    def create(self, request, *, draft_id="", draft_revision=None):
+        task_id = draft_id or uuid4().hex
         with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
             session_id = request.session_id or task_id
-            if request.session_id:
-                if not db.execute("SELECT 1 FROM sessions WHERE id=?", (session_id,)).fetchone():
+            if db.execute("SELECT 1 FROM project_trash WHERE id=?", (session_id,)).fetchone():
+                raise ValueError("该项目已移入回收站")
+            if draft_id:
+                if db.execute("SELECT 1 FROM draft_replies WHERE id=?", (draft_id,)).fetchone():
+                    raise ValueError("请等待当前对话完成并保存，或先停止本轮回复")
+                draft = db.execute(
+                    """SELECT d.state,d.named,coalesce(p.parent_id,'') AS parent
+                       FROM project_drafts d LEFT JOIN draft_parents p ON d.id=p.draft_id
+                       WHERE d.id=? AND d.revision=?""",
+                    (draft_id, draft_revision),
+                ).fetchone()
+                if not draft or draft["parent"] != request.session_id:
+                    raise ValueError("草稿已修改或已开始调研，请刷新项目")
+                if draft["parent"]:
+                    db.execute("DELETE FROM draft_parents WHERE draft_id=?", (draft_id,))
+                    db.execute("DELETE FROM sessions WHERE id=?", (draft_id,))
+                elif not draft["named"]:
+                    db.execute(
+                        "UPDATE sessions SET title=? WHERE id=?", (request.topic[:160], draft_id)
+                    )
+                db.execute("DELETE FROM project_drafts WHERE id=?", (draft_id,))
+            elif request.session_id:
+                if not db.execute(
+                    "SELECT 1 FROM task_sessions WHERE session_id=?", (session_id,)
+                ).fetchone():
                     raise KeyError(session_id)
             else:
                 db.execute(
@@ -100,9 +149,40 @@ class Store:
                 ),
             )
             db.execute("INSERT INTO task_sessions VALUES(?,?)", (task_id, session_id))
+            if draft_id:
+                self._import_discussion(
+                    db, session_id, task_id, json.loads(draft["state"]).get("turns", [])
+                )
             db.execute("UPDATE sessions SET updated=? WHERE id=?", (now(), session_id))
         self.event(task_id, "created", "search", "调研任务已创建")
         return task_id
+
+    @staticmethod
+    def _import_discussion(db, session_id, task_id, turns):
+        # 保留立项对话和时间，选题网页不能作为论文证据。
+        for turn in turns:
+            created = turn.get("created") or now()
+            for role, key in (("user", "question"), ("assistant", "answer")):
+                mid = db.execute(
+                    """INSERT INTO messages(session_id,task_id,role,content,status,created)
+                     VALUES(?,?,?,?,'completed',?)""",
+                    (session_id, task_id, role, turn[key], created),
+                ).lastrowid
+                if role == "assistant":
+                    context = {
+                        "mode": "planning",
+                        "elapsed_ms": turn.get("elapsed_ms"),
+                        "suggestions": turn.get("suggestions", []),
+                        "web_sources": turn.get("sources", []),
+                    }
+                    db.execute("INSERT INTO message_context VALUES(?,?)", (mid, encode(context)))
+
+    def deleted(self, project_id):
+        with self.connect() as db:
+            return (
+                db.execute("SELECT 1 FROM project_trash WHERE id=?", (project_id,)).fetchone()
+                is not None
+            )
 
     def get(self, task_id):
         with self.connect() as db:
@@ -123,16 +203,26 @@ class Store:
             return [
                 dict(r)
                 for r in db.execute("""
-                SELECT s.*, (SELECT COUNT(*) FROM task_sessions x WHERE x.session_id=s.id) AS task_count,
-                (SELECT t.id FROM tasks t JOIN task_sessions x ON x.task_id=t.id
-                 WHERE x.session_id=s.id ORDER BY t.created DESC LIMIT 1) AS latest_task_id
-                FROM sessions s ORDER BY s.updated DESC
+                WITH visible AS (
+                    SELECT x.session_id, t.id,
+                        row_number() OVER (PARTITION BY x.session_id ORDER BY t.created DESC) AS rn,
+                        count(*) OVER (PARTITION BY x.session_id) AS task_count
+                    FROM task_sessions x JOIN tasks t ON t.id=x.task_id
+                    WHERE json_extract(t.request,'$.mode')='live'
+                )
+                SELECT s.*, v.task_count, v.id AS latest_task_id
+                FROM sessions s JOIN visible v ON v.session_id=s.id AND v.rn=1
+                WHERE s.id NOT IN (SELECT id FROM project_trash)
+                ORDER BY s.updated DESC
             """)
             ]
 
-    def session(self, session_id):
+    def session(self, session_id, task_id=None, include_messages=True):
         with self.connect() as db:
-            row = db.execute("SELECT * FROM sessions WHERE id=?", (session_id,)).fetchone()
+            row = db.execute(
+                "SELECT * FROM sessions WHERE id=? AND id NOT IN (SELECT id FROM project_trash)",
+                (session_id,),
+            ).fetchone()
             if not row:
                 raise KeyError(session_id)
             result = dict(row)
@@ -141,18 +231,35 @@ class Store:
                 for r in db.execute(
                     """
                 SELECT t.id,t.topic,t.status,t.stage,t.created FROM tasks t JOIN task_sessions x
-                ON t.id=x.task_id WHERE x.session_id=? ORDER BY t.created DESC
+                ON t.id=x.task_id WHERE x.session_id=? AND json_extract(t.request,'$.mode')='live'
+                ORDER BY t.created DESC
             """,
                     (session_id,),
                 )
             ]
             result["messages"] = []
+            if not result["tasks"] or (
+                task_id and not any(t["id"] == task_id for t in result["tasks"])
+            ):
+                raise KeyError(task_id or session_id)
+            if not include_messages:
+                return result
+            active = db.execute(
+                "SELECT task_id FROM messages WHERE session_id=? AND status='running'",
+                (session_id,),
+            ).fetchone()
+            result["active_task_id"] = active[0] if active else None
             for row in db.execute(
-                "SELECT * FROM messages WHERE session_id=? ORDER BY id", (session_id,)
+                """SELECT m.*, c.value AS context FROM messages m
+                   JOIN tasks t ON t.id=m.task_id AND json_extract(t.request,'$.mode')='live'
+                   LEFT JOIN message_context c ON m.id=c.message_id
+                   WHERE m.session_id=? AND (? IS NULL OR m.task_id=?) ORDER BY m.id""",
+                (session_id, task_id, task_id),
             ):
                 item = dict(row)
                 item["evidence_ids"] = json.loads(item["evidence_ids"])
                 item["usage"] = json.loads(item["usage"])
+                item["context"] = json.loads(item["context"] or "{}")
                 result["messages"].append(item)
             return result
 
@@ -162,11 +269,11 @@ class Store:
                 "UPDATE sessions SET title=?,updated=? WHERE id=?", (title, now(), session_id)
             )
 
-    def begin_chat(self, session_id, task_id, content):
+    def begin_chat(self, session_id, task_id, content, scope=None):
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             if not db.execute(
-                "SELECT 1 FROM task_sessions WHERE task_id=? AND session_id=?",
+                "SELECT 1 FROM task_sessions WHERE task_id=? AND session_id=? AND session_id NOT IN (SELECT id FROM project_trash)",
                 (task_id, session_id),
             ).fetchone():
                 raise KeyError(task_id)
@@ -174,26 +281,50 @@ class Store:
                 "SELECT 1 FROM messages WHERE session_id=? AND status='running'", (session_id,)
             ).fetchone():
                 raise ValueError("当前会话正在回复，请等待完成")
-            db.execute(
+            question = db.execute(
                 "INSERT INTO messages(session_id,task_id,role,content,status,created) VALUES(?,?,'user',?,'completed',?)",
                 (session_id, task_id, content, now()),
             )
+            if scope:
+                db.execute(
+                    "INSERT INTO message_context VALUES(?,?)",
+                    (question.lastrowid, encode({"scope": scope})),
+                )
             message_id = db.execute(
                 "INSERT INTO messages(session_id,task_id,role,content,status,created) VALUES(?,?,'assistant','','running',?)",
                 (session_id, task_id, now()),
             ).lastrowid
             db.execute("UPDATE sessions SET updated=? WHERE id=?", (now(), session_id))
-            return message_id
+            log.info("会话 %s  回复 #%d 开始", task_id[:8], message_id)
+        return message_id
 
-    def finish_chat(self, message_id, content, evidence_ids=None, usage=None, status="completed"):
+    def finish_chat(
+        self, message_id, content, evidence_ids=None, usage=None, status="completed", context=None
+    ):
         with self.connect() as db:
             db.execute(
                 "UPDATE messages SET content=?,evidence_ids=?,usage=?,status=? WHERE id=?",
                 (content, encode(evidence_ids or []), encode(usage or {}), status, message_id),
             )
+            if context:
+                db.execute(
+                    "INSERT OR REPLACE INTO message_context VALUES(?,?)",
+                    (message_id, encode(context)),
+                )
             db.execute(
                 "UPDATE sessions SET updated=? WHERE id=(SELECT session_id FROM messages WHERE id=?)",
                 (now(), message_id),
+            )
+
+        if status != "running":
+            tokens = (usage or {}).get("chat", {})
+            log.info(
+                "回复 #%d  %s  调用 %d 次  输入 %d / 输出 %d tokens",
+                message_id,
+                label(status),
+                tokens.get("calls", 0),
+                tokens.get("input_tokens", 0),
+                tokens.get("output_tokens", 0),
             )
 
     def list(self):
@@ -201,7 +332,9 @@ class Store:
             return [
                 dict(r)
                 for r in db.execute(
-                    "SELECT id,topic,status,stage,error,created,updated FROM tasks ORDER BY created DESC LIMIT 100"
+                    """SELECT id,topic,status,stage,error,created,updated FROM tasks WHERE json_extract(request,'$.mode')='live'
+                    AND id NOT IN (SELECT task_id FROM task_sessions WHERE session_id IN (SELECT id FROM project_trash))
+                    ORDER BY created DESC LIMIT 100"""
                 )
             ]
 
@@ -209,7 +342,7 @@ class Store:
         with self.connect() as db:
             return (
                 db.execute(
-                    "UPDATE tasks SET status='running',error='',updated=? WHERE id=? AND status IN ('queued','failed','interrupted','cancelled')",
+                    "UPDATE tasks SET status='running',error='',updated=? WHERE id=? AND status IN ('queued','failed','interrupted','cancelled') AND id NOT IN (SELECT task_id FROM task_sessions WHERE session_id IN (SELECT id FROM project_trash))",
                     (now(), task_id),
                 ).rowcount
                 == 1
@@ -226,6 +359,15 @@ class Store:
                 (task_id, now(), "checkpoint", stage, message, "{}"),
             )
 
+        log.info(
+            "任务 %s  %s  已保存  文献 %d 篇  证据 %d 条  正文 %d 节",
+            task_id[:8],
+            label(stage),
+            len(state.get("papers", [])),
+            len(state.get("evidence", [])),
+            len(state.get("sections", [])),
+        )
+
     def status(self, task_id, status, error=""):
         with self.connect() as db:
             db.execute(
@@ -233,12 +375,44 @@ class Store:
                 (status, error, now(), task_id),
             )
 
+        log.info("任务 %s  %s", task_id[:8], label(status))
+
     def event(self, task_id, kind, stage, message, detail=None):
         with self.connect() as db:
             db.execute(
                 "INSERT INTO events(task_id,at,kind,stage,message,detail) VALUES(?,?,?,?,?,?)",
                 (task_id, now(), kind, stage, message, encode(detail or {})),
             )
+
+        if kind == "tool" and detail:
+            log.info(
+                "任务 %s  %s  %s  %s",
+                task_id[:8],
+                label(stage),
+                detail.get("tool"),
+                label(detail.get("status", "")),
+            )
+        elif kind in {"stage", "retry", "fallback"}:
+            log.info("任务 %s  %s  %s", task_id[:8], label(stage), label(kind))
+
+    def tool_activity(self, task_id):
+        """每次调用只算最后的状态，避免把启动和完成当作两次工具调用。"""
+        with self.connect() as db:
+            rows = db.execute(
+                """
+                WITH latest AS (
+                    SELECT max(id) AS id FROM events
+                    WHERE task_id=? AND kind='tool'
+                    GROUP BY json_extract(detail,'$.call_id')
+                )
+                SELECT stage, json_extract(detail,'$.tool') AS tool,
+                    json_extract(detail,'$.status') AS status, count(*) AS calls
+                FROM events JOIN latest USING(id)
+                GROUP BY stage,tool,status ORDER BY min(events.id)
+                """,
+                (task_id,),
+            )
+            return [dict(row) for row in rows]
 
     def events(self, task_id, after=0):
         with self.connect() as db:
@@ -250,6 +424,8 @@ class Store:
 
     def reconcile(self):
         with self.connect() as db:
+            # 服务重启后未返回的提问仍保存在草稿输入框中，不自动重发。
+            db.execute("DELETE FROM draft_replies WHERE result IS NULL")
             db.execute(
                 "UPDATE messages SET status='failed',content='服务中断，未完成此次回复；可以重新提问。' WHERE status='running'"
             )

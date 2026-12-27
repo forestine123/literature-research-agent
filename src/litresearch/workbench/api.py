@@ -11,18 +11,39 @@ from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException, UploadFile
 from fastapi import Request as HTTPRequest
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from .conversation import reply
+from .chat.topic_form import TopicInput
+from .chat.topics import discuss
+from .chat.web_search import is_official
+from .conversation import reply, resolve_scope
+from .discussions import discussion_router, stream_response
 from .engine import Engine
 from .exporting import report_html
-from .model import ModelClient, ModelError
+from .model import ModelClient, ModelError, endpoint, list_models
 from .pdf_export import report_pdf
+from .projects import TaskCreation, projects_router
 from .reading import MAX_BYTES
-from .schemas import STAGES, ChatInput, ConversationName, Probe, Request, Settings
+from .runtime_log import log
+from .schemas import (
+    MIN_YEAR,
+    PAPER_LIMIT,
+    STAGES,
+    ChatInput,
+    ConversationName,
+    Probe,
+    Provider,
+    Request,
+    Settings,
+    current_year,
+)
 from .store import Store
+from .streaming import LiveAnswer
+from .streaming import event as stream_event
 from .vectors import VectorIndex
 
 
@@ -31,6 +52,8 @@ def create_app(root=None):
     store = Store(root)
     running, cancels = {}, {}
     chats = {}
+    live_chats = {}
+    topic_requests = set()
 
     @asynccontextmanager
     async def lifespan(app):
@@ -38,7 +61,7 @@ def create_app(root=None):
         yield
         for signal in cancels.values():
             signal.set()
-        tasks = list(running.values()) + list(chats.values())
+        tasks = list(running.values()) + list(chats.values()) + list(topic_requests)
         if tasks:
             done, pending = await asyncio.wait(tasks, timeout=5)
             for task in pending:
@@ -47,6 +70,8 @@ def create_app(root=None):
 
     app = FastAPI(title="文献调研工作台", lifespan=lifespan)
     app.state.store = store
+    app.include_router(projects_router(store))
+    app.include_router(discussion_router(store, topic_requests))
     app.add_middleware(
         TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "[::1]", "testserver"]
     )
@@ -67,7 +92,10 @@ def create_app(root=None):
         if not re.fullmatch(r"[a-f0-9]{32}", task_id):
             raise HTTPException(404, "任务不存在")
         try:
-            return store.get(task_id)
+            current = store.get(task_id)
+            if current["request"].get("mode") != "live" or store.deleted(current["session_id"]):
+                raise KeyError(task_id)
+            return current
         except KeyError:
             raise HTTPException(404, "任务不存在") from None
 
@@ -76,7 +104,18 @@ def create_app(root=None):
             raise HTTPException(409, "任务正在运行或已经完成")
         signal = asyncio.Event()
         cancels[task_id] = signal
-        engine = Engine(store, task_id, signal)
+        try:
+            engine = Engine(store, task_id, signal)
+        except Exception as exc:
+            cancels.pop(task_id, None)
+            reason = (
+                "历史调研配置已不符合当前限制，请使用追加调研调整参数。"
+                if isinstance(exc, ValueError)
+                else "无法初始化调研，请检查运行环境。"
+            )
+            store.status(task_id, "failed", reason)
+            log.warning("任务 %s 初始化失败 %s", task_id[:8], type(exc).__name__)
+            raise HTTPException(409, reason) from None
         background = asyncio.create_task(engine.run())
         running[task_id] = background
 
@@ -88,7 +127,61 @@ def create_app(root=None):
 
     @app.get("/api/health")
     def health():
-        return {"ok": True, "version": "0.2.0", "stages": STAGES}
+        return {
+            "ok": True,
+            "service": "litresearch",
+            "version": "0.2.0",
+            "stages": STAGES,
+            "running_tasks": len(running),
+            "running_chats": len(chats) + len(topic_requests),
+        }
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid_request(request: HTTPRequest, error: RequestValidationError):
+        # Pydantic 的默认校验错误可能包含整份配置及未脱敏凭据。
+        if request.url.path == "/api/tasks":
+            for issue in error.errors():
+                if issue["loc"][-1] == "max_papers":
+                    return JSONResponse(
+                        {"detail": f"在线篇数必须是 1 至 {PAPER_LIMIT} 之间的整数"}, 422
+                    )
+                if issue["loc"][-1] == "uploads":
+                    return JSONResponse({"detail": f"最多选择 {PAPER_LIMIT} 份 PDF"}, 422)
+                if issue["loc"][-1] in ("year_from", "year_to"):
+                    return JSONResponse(
+                        {"detail": f"检索年份必须是 {MIN_YEAR} 至 {current_year()} 之间的整数"}, 422
+                    )
+                if issue["type"] == "value_error" and issue.get("ctx", {}).get("error"):
+                    return JSONResponse({"detail": str(issue["ctx"]["error"])}, 422)
+        if request.url.path.startswith("/api/projects/") and not request.url.path.endswith(
+            "/discussion"
+        ):
+            return JSONResponse({"detail": "项目内容格式不正确，请检查名称或草稿内容"}, 422)
+        if request.url.path == "/api/topics/discuss" or request.url.path.endswith("/discussion"):
+            return JSONResponse({"detail": "请检查选题内容、资料设置及消息长度。"}, 422)
+        if request.url.path.startswith("/api/settings"):
+            return JSONResponse({"detail": "配置无效，请检查服务名称、参数范围与模型分配"}, 422)
+        return await request_validation_exception_handler(request, error)
+
+    def resolve_provider(name: str, draft: Provider | None, saved: Settings) -> Provider:
+        previous = saved.providers.get(name)
+        if draft is None:
+            if previous is None:
+                raise HTTPException(404, "模型服务不存在")
+            return previous
+        if draft.api_key == "********":
+            if (
+                not previous
+                or previous.base_url != draft.base_url
+                or previous.backend != draft.backend
+            ):
+                raise HTTPException(400, "更改服务地址或协议后请重新输入密钥")
+            draft.api_key = previous.api_key
+        try:
+            endpoint(draft, "/models")
+        except ModelError as exc:
+            raise HTTPException(400, str(exc)) from None
+        return draft
 
     @app.get("/api/settings")
     def settings():
@@ -98,44 +191,103 @@ def create_app(root=None):
     def update_settings(value: Settings):
         old = store.settings()
         for name, provider in value.providers.items():
-            if provider.api_key == "********":
-                previous = old.providers.get(name)
-                if (
-                    not previous
-                    or previous.base_url != provider.base_url
-                    or previous.backend != provider.backend
-                ):
-                    raise HTTPException(400, "更改服务地址或协议后请重新输入密钥")
-                provider.api_key = previous.api_key
+            resolve_provider(name, provider, old)
         for key in ("openalex_key", "semantic_scholar_key"):
             if getattr(value, key) == "********":
                 setattr(value, key, getattr(old, key))
+        if value.web_search_provider and not is_official(
+            value.providers[value.web_search_provider]
+        ):
+            raise HTTPException(400, "联网搜索只接受 DeepSeek 官方 API 地址。")
         store.save_settings(value)
         return store.public_settings()
 
+    @app.post("/api/settings/models/{provider_id}")
+    async def models(provider_id: str, draft: Provider | None = None):
+        provider = resolve_provider(provider_id, draft, store.settings())
+        try:
+            items = await list_models(provider)
+            log.info("模型列表  获取成功  %d 个", len(items))
+            return {"models": items}
+        except ModelError as exc:
+            raise HTTPException(400, str(exc)) from None
+
     @app.post("/api/settings/test/{provider_id}")
-    async def test_provider(provider_id: str):
+    async def test_provider(provider_id: str, draft: Provider | None = None):
         config = store.settings()
-        if provider_id not in config.providers:
-            raise HTTPException(404, "Provider 不存在")
+        config.providers[provider_id] = resolve_provider(provider_id, draft, config)
         config.agents["search"] = provider_id
         config.fallbacks = {}
         model = ModelClient(config, Request(topic="连通性测试"), lambda *args: None)
         try:
             result = await model.json("search", '仅返回 {"ok": true}。', {}, Probe)
+            log.info("模型测试  %s", "通过" if result.ok else "未通过")
             return {"ok": result.ok, "usage": model.usage}
         except ModelError as exc:
             raise HTTPException(400, str(exc)) from None
+
+    async def topic_events(value):
+        live = LiveAnswer()
+        job = asyncio.create_task(discuss(store.settings(), value, live))
+        topic_requests.add(job)
+        log.info("草稿对话开始")
+        try:
+            async for chunk in live.events(job):
+                yield chunk
+            result = job.result()
+            result["elapsed_ms"] = live.elapsed_ms
+            log.info(
+                "草稿对话完成  %d 项更改  %.1f 秒", len(result["changes"]), live.elapsed_ms / 1000
+            )
+            yield stream_event("done", result)
+        except ModelError as exc:
+            yield stream_event("failed", str(exc))
+        except Exception:
+            log.warning("草稿对话未能完成")
+            yield stream_event("failed", "对话未完成，请检查配置后重试。")
+        finally:
+            topic_requests.discard(job)
+            if not job.done():
+                job.cancel()
+            await asyncio.gather(job, return_exceptions=True)
+
+    @app.post("/api/topics/discuss")
+    async def topic_discussion(value: TopicInput, request: HTTPRequest):
+        if "text/event-stream" in request.headers.get("accept", ""):
+            return stream_response(topic_events(value))
+        job = asyncio.create_task(discuss(store.settings(), value))
+        topic_requests.add(job)
+        log.info("选题对话开始")
+        try:
+            while not job.done():
+                await asyncio.wait({job}, timeout=0.4)
+                if await request.is_disconnected():
+                    raise HTTPException(499, "选题请求已取消")
+            result = job.result()
+            log.info(
+                "选题对话完成  %d 个候选  %d 项表单更改",
+                len(result["suggestions"]),
+                len(result["changes"]),
+            )
+            return result
+        except ModelError as exc:
+            log.warning("选题对话未完成，请检查模型或搜索服务")
+            raise HTTPException(400, str(exc)) from None
+        finally:
+            topic_requests.discard(job)
+            if not job.done():
+                job.cancel()
+            await asyncio.gather(job, return_exceptions=True)
 
     @app.get("/api/tasks")
     def tasks():
         return store.list()
 
-    def session(session_id):
+    def session(session_id, task_id=None, include_messages=False):
         if not re.fullmatch(r"[a-f0-9]{32}", session_id):
             raise HTTPException(404, "会话不存在")
         try:
-            return store.session(session_id)
+            return store.session(session_id, task_id, include_messages)
         except KeyError:
             raise HTTPException(404, "会话不存在") from None
 
@@ -144,36 +296,89 @@ def create_app(root=None):
         return store.sessions()
 
     @app.get("/api/sessions/{session_id}")
-    def get_session(session_id: str):
-        return session(session_id)
+    def get_session(session_id: str, task_id: str | None = None, include_messages: bool = True):
+        return session(session_id, task_id, include_messages)
 
     @app.put("/api/sessions/{session_id}")
     def rename_session(session_id: str, value: ConversationName):
         session(session_id)
         store.rename_session(session_id, value.title)
-        return session(session_id)
+        return session(session_id, include_messages=True)
 
     @app.post("/api/sessions/{session_id}/messages", status_code=202)
-    async def send_message(session_id: str, value: ChatInput):
+    async def send_message(session_id: str, value: ChatInput, stream: bool = False):
         session(session_id)
         current = task(value.task_id)
         if current["session_id"] != session_id:
             raise HTTPException(400, "此调研不属于当前会话")
-        if current["request"]["mode"] == "demo":
-            raise HTTPException(400, "合成演示不调用模型，请在真实调研会话中追问")
         try:
-            message_id = store.begin_chat(session_id, value.task_id, value.content)
+            scope = resolve_scope(current, value.scope)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        try:
+            message_id = store.begin_chat(session_id, value.task_id, value.content, scope)
+        except KeyError:
+            raise HTTPException(404, "项目不存在或已移入回收站") from None
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from None
+        live = LiveAnswer() if stream else None
         background = asyncio.create_task(
-            reply(store, session_id, value.task_id, message_id, value.content)
+            reply(
+                store,
+                session_id,
+                value.task_id,
+                message_id,
+                value.content,
+                value.lookup_only,
+                live=live,
+            )
         )
         chats[session_id] = background
-        background.add_done_callback(lambda _: chats.pop(session_id, None))
+        if live:
+            live_chats[message_id] = (session_id, value.task_id, live, background)
+
+        def finished(completed):
+            live_chats.pop(message_id, None)
+            if chats.get(session_id) is completed:
+                chats.pop(session_id, None)
+
+        background.add_done_callback(finished)
         return {"id": message_id}
 
+    @app.get("/api/sessions/{session_id}/messages/{message_id}/stream")
+    async def stream_message(session_id: str, message_id: int, task_id: str):
+        record = live_chats.get(message_id)
+        if not record or record[:2] != (session_id, task_id):
+            # 已结束或兼容接口的消息由已持久化的会话快照恢复。
+            return Response(status_code=204)
+        _, _, live, job = record
+
+        async def generate():
+            async for chunk in live.events(job):
+                yield chunk
+            yield stream_event("done", {"id": message_id})
+
+        return stream_response(generate())
+
+    @app.post("/api/sessions/{session_id}/messages/cancel")
+    async def cancel_message(session_id: str):
+        session(session_id)
+        background = chats.get(session_id)
+        if background and not background.done():
+            background.cancel()
+            await asyncio.gather(background, return_exceptions=True)
+            for message in store.session(session_id)["messages"]:
+                if message["role"] == "assistant" and message["status"] == "running":
+                    store.finish_chat(
+                        message["id"],
+                        "回复已停止。可以调整问题后重新发送。",
+                        usage=message.get("usage", {}),
+                        status="cancelled",
+                    )
+        return {"ok": True}
+
     @app.post("/api/tasks", status_code=201)
-    async def create(request: Request):
+    async def create(request: TaskCreation):
         if request.session_id:
             session(request.session_id)
         for upload in request.uploads:
@@ -182,18 +387,34 @@ def create_app(root=None):
                 or not (root / "uploads" / f"{upload}.pdf").exists()
             ):
                 raise HTTPException(400, "上传文件不存在")
-        if request.mode == "live":
-            config = store.settings()
-            missing = [s for s in STAGES if not config.providers[config.agents[s]].model]
-            if missing:
-                raise HTTPException(400, "请先在模型设置中填写各阶段模型并测试连通性")
-        task_id = store.create(request)
+        config = store.settings()
+        missing = [s for s in STAGES if not config.providers[config.agents[s]].model]
+        if missing:
+            raise HTTPException(400, "请先在模型设置中填写各阶段模型并测试连通性")
+        clean = Request.model_validate(request.model_dump(exclude={"draft_id", "draft_revision"}))
+        try:
+            task_id = store.create(
+                clean, draft_id=request.draft_id, draft_revision=request.draft_revision
+            )
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from None
         launch(task_id)
         return {"id": task_id}
 
     @app.get("/api/tasks/{task_id}")
     def get_task(task_id: str):
-        return task(task_id)
+        current = task(task_id)
+        attached = []
+        for uid in current["request"].get("uploads", []):
+            if not re.fullmatch(r"[a-f0-9]{32}", uid):
+                continue
+            pdf = root / "uploads" / f"{uid}.pdf"
+            try:
+                meta = json.loads(pdf.with_suffix(".json").read_text(encoding="utf-8"))
+                attached.append({"id": uid, "name": meta["name"], "size": pdf.stat().st_size})
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+        return {**current, "upload_files": attached}
 
     @app.post("/api/tasks/{task_id}/resume")
     async def resume(task_id: str):
@@ -296,7 +517,8 @@ def create_app(root=None):
         task(task_id)
         if not 1 <= len(q) <= 1000:
             raise HTTPException(400, "查询长度应为 1—1000 字符")
-        index = await asyncio.to_thread(VectorIndex, root, task_id, store.settings())
+        config = store.settings()
+        index = await asyncio.to_thread(VectorIndex, root, task_id, config)
         try:
             return await index.query(q)
         except Exception:
@@ -315,10 +537,21 @@ def create_app(root=None):
         (folder / f"{upload_id}.json").write_text(
             json.dumps({"name": name}, ensure_ascii=False), encoding="utf-8"
         )
-        return {"id": upload_id, "name": name}
+        return {"id": upload_id, "name": name, "size": len(data)}
+
+    @app.get("/api/uploads/{upload_id}/pdf")
+    def preview_upload(upload_id: str):
+        if not re.fullmatch(r"[a-f0-9]{32}", upload_id):
+            raise HTTPException(404, "附件不存在")
+        path = root / "uploads" / f"{upload_id}.pdf"
+        if not path.is_file():
+            raise HTTPException(404, "附件不存在")
+        return FileResponse(
+            path, media_type="application/pdf", headers={"Content-Disposition": "inline"}
+        )
 
     frontend = Path(__file__).resolve().parents[3] / "frontend" / "dist"
-    if frontend.exists():
+    if (frontend / "assets").is_dir():
         app.mount("/assets", StaticFiles(directory=frontend / "assets"), name="assets")
 
     @app.get("/favicon.svg", include_in_schema=False)
@@ -338,11 +571,23 @@ def create_app(root=None):
 
 
 def main():
+    import argparse
+    from threading import Thread
+
     import uvicorn
 
-    uvicorn.run(
-        create_app(),
-        host="127.0.0.1",
-        port=int(os.environ.get("LITRESEARCH_PORT", "8765")),
-        workers=1,
-    )
+    from .runtime_log import announce_ready, configure_log
+
+    parser = argparse.ArgumentParser(description="知序文献调研工作台")
+    parser.add_argument("--open-browser", action="store_true")
+    args = parser.parse_args()
+    root = Path(os.environ.get("LITRESEARCH_DATA", "data"))
+    port = int(os.environ.get("LITRESEARCH_PORT", "8765"))
+    configure_log(root)
+    app = create_app(root)
+    url = f"http://127.0.0.1:{port}"
+    Thread(target=announce_ready, args=(url, args.open_browser), daemon=True).start()
+    try:
+        uvicorn.run(app, host="127.0.0.1", port=port, workers=1, access_log=False)
+    finally:
+        log.info("工作台已停止")

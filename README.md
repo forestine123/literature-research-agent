@@ -2,15 +2,35 @@
 
 面向综合工程设计课程的可运行第一版。依据最新选题报告，采用 **Python 3.12 + FastAPI + Vue 3 + LangGraph + SQLite + ChromaDB**，实现多源检索、渐进阅读、分层分析、证据约束写作与实时进度。
 
+## 讲解 Agent 源码
+
+先读 [工作台 Agent 源码讲解](docs/agent-guide.md)，从 [LangGraph 图](src/litresearch/workbench/agent/graph.py) 进入 [五个节点](src/litresearch/workbench/agent/nodes)，在 [工具入口](src/litresearch/workbench/agent/tools.py) 查看每次调用如何记录。讲解页可逐个切换源码、产物和执行记录，也能从正文回查原文。
+
+```powershell
+uv run --locked python scripts/agent_walkthrough.py
+Invoke-Item .\outputs\agent-walkthrough\index.html
+```
+
+讲解脚本从本机已完成的调研中只读提取数据，默认优先选择阶段事件完整的最新任务。用 `--task <ID>` 指定版本，用 `--mermaid` 单独输出图。首次使用请先完成一次调研。
+
 ## 启动
 
-Windows PowerShell 在本目录运行：
+Windows 可直接双击 [启动工作台.cmd](启动工作台.cmd)，也可以在项目目录打开 PowerShell。两个入口使用同一份脚本。
 
 ```powershell
 .\启动工作台.ps1
 ```
 
-或手动执行：
+脚本检查 Python 环境和前端锁文件，每次冷启动都重新构建页面。健康检查通过后自动打开浏览器，保留控制台查看任务进度。已经运行时再次打开会复用原服务。修改代码后在原窗口按 Ctrl+C 停止，再启动即可更新。
+
+| 操作 | 命令 |
+|---|---|
+| 查看正在执行的调研、对话数量和最近日志 | `.\启动工作台.ps1 -Status` |
+| 实时查看运行记录 | 双击 [查看运行情况.cmd](查看运行情况.cmd) 或运行 `.\启动工作台.ps1 -Follow`，关闭查看窗口不会停止服务 |
+| 启动但不打开浏览器 | `.\启动工作台.ps1 -NoBrowser` |
+| 重装前端依赖后启动 | `.\启动工作台.ps1 -Reinstall` |
+
+手动启动可执行以下命令。
 
 ```powershell
 uv sync --locked
@@ -25,13 +45,19 @@ uv run litresearch-web
 
 ## 使用
 
-浅色界面、执行链路和本轮课程主流程验收见 [验收记录](docs/course-flow-validation-2026-10-30.md)。在任务中打开「执行链路」，可展开工具输入输出、查看用时，并直接打开论文、证据和报告成果；同一会话的历史版本通过顶部下拉框切换。
+浅色界面、执行链路和本轮课程主流程验收见 [验收记录](docs/course-flow-validation-2026-10-30.md)。在任务中打开「执行过程」，可展开工具输入输出、查看用时，并直接打开论文、证据和报告成果；同一会话的历史版本通过顶部下拉框切换。
 
-1. 在“模型与服务设置”中填写 Provider、Base URL、模型名和 API Key，保存并测试连接。支持 OpenAI / OpenAI 兼容 / Anthropic / Anthropic 兼容，阶段可选择独立模型和回退。
-2. 输入主题、关注点、年份、来源与篇数。建议首次使用 3 篇验证；也可上传固定 PDF，上传任务不会冒充在线检索。
+1. 打开「模型设置」，选择协议，填写 API 地址和密钥。点「获取模型」后可筛选并选择，或手动填入模型 ID。测试连接后保存。在「模型分配」可为右侧对话与五个调研阶段分别指定主服务和备用服务。
+2. 直接填主题，或在右侧「研究对话」说明研究方向。说“选第二个，近五年，最多 8 篇，只用 arXiv”即可更新草稿。「调研资料」支持选择在线来源、勾选 PDF 或混合调研。在线篇数手填，与勾选的 PDF 合计最多 15 篇。年份和数量在输入及启动时校验。点击「开始调研」才会创建任务。
 3. 查看五阶段进度、文献库、阅读覆盖、证据索引与 token 用量。正文引用可点击回查原文。
-4. 导出 Markdown 或完整 JSON。任务失败时先修复相应配置，再点击“恢复执行”。
-5. 无 API 时可使用“运行离线演示”；合成材料与真实调研在界面和报告中明确区分。
+4. 导出 Markdown、JSON、HTML 或 PDF。任务失败时先修复相应配置，再点击“恢复执行”。
+5. 缺少模型或未取得可用论文时会显示原因。历史样例保存在本机，工作台仅开放正式任务。
+
+## 右侧研究助手
+
+[使用方法、独立对话图与验收记录](docs/sessions-and-usage.md) · [对话图源码](src/litresearch/workbench/chat/graph.py)
+
+首页的研究对话可以自由聊天，不会因为普通问题擅自填写草稿。新建和追加调研时，[选题图](src/litresearch/workbench/chat/topics.py) 按指令编辑草稿。配置可用时按需调用 [DeepSeek 网页搜索工具](src/litresearch/workbench/chat/web_search.py)。调研开始后，研究对话自动识别左侧稿件、参考文献和证据。问“你写的这篇为什么引用它”可结合章节与原文追问。
 
 ## 已实现与边界
 
@@ -39,6 +65,7 @@ uv run litresearch-web
 - PDF 下载、按物理页生成文本 Markdown、分块、信息提取与本地向量索引。
 - 子主题分析、全局综合、大纲证据映射、逐节写作、模型审查与最多两轮修改。
 - 原文定位、未知引用拦截、论文方法与实验条件对比表。
+- 项目草稿自动保存、空白复用、回收站、分版本会话、Markdown 流式回复及手动或自动压缩。操作详见[工作台使用说明](docs/sessions-and-usage.md)。
 - SQLite 检查点、SSE 回放、刷新恢复、启动孤儿任务对账、协作式停止。
 - Provider 配置脱敏返回；本地数据和密钥不进入 Git。
 
@@ -56,7 +83,7 @@ npm run build
 
 默认测试不访问付费模型。`scripts/live_smoke.py` 是显式联网验收脚本，会使用本地模型配置和产生 API 用量；勿在已有工作台实例运行时用相同数据目录并行启动该脚本。
 
-旧版离线 CLI 保留：`uv run litresearch demo --topic "文献调研方法"`。
+`uv run litresearch` 和 `uv run litresearch-web` 均启动同一工作台。
 
 ## 文档
 

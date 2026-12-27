@@ -1,8 +1,8 @@
-> 历史 M0 规划：最新选题报告已扩展为三源检索、FastAPI + Vue 3、五阶段 Agent 与 ChromaDB。当前实现请见 [第一版工作台](v1-workbench.md)，验收见 [记录](v1-validation.md)。下文保留作为早期设计记录。
+> 历史 M0 规划：最新选题报告已扩展为三源检索、FastAPI + Vue 3、五阶段 Agent 与 ChromaDB。当前工作台请见 [Agent 源码、节点和工具](agent-guide.md) 与 [第一版工作台](v1-workbench.md)，验收见 [记录](v1-validation.md)。下文保留作为早期设计记录。
 
 # 架构与接口
 
-## 当前可运行流程
+## 早期 M0 离线 CLI 流程
 
 ```mermaid
 flowchart LR
@@ -15,7 +15,7 @@ flowchart LR
   V --> O[CLI: Markdown和JSON导出]
 ```
 
-当前DemoModel是确定性函数，DemoLiterature是合成材料；以上是编排基础，不是自主科研Agent。M3将在读取后增加缺口分析、综合比较及受预算控制的补检索分支。
+早期命令行入口已下线。旧版同步接口继续由测试覆盖，当前工作台使用独立的异步图。
 
 ## 契约
 
@@ -27,7 +27,7 @@ flowchart LR
 | ModelPort.extract | PaperRecord、Document | Finding列表 | 成员一 |
 | LiteraturePort.search | 查询字符串、数量上限 | PaperRecord列表 | 成员二 |
 | LiteraturePort.read | PaperRecord | 同一paper_id的Document | 成员二 |
-| run_research | 请求及两个端口、明确mode | ResearchReport | 成员一 |
+| run_research | 请求及两个端口 | ResearchReport | 成员一 |
 | render_markdown | ResearchReport | Markdown字符串 | 成员三 |
 
 M0为同步端口。接入网络时为请求设置明确超时；若改为异步，在独立变更中同步迁移图和测试，不在同步端口内无界等待。
