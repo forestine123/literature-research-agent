@@ -3,23 +3,32 @@
 from collections.abc import Iterator
 
 from ... import prompts
+from ...model import OutputLimitError
 from ...schemas import Block, Extraction, Paper, Reading, Relevance
+from ...sources import paper_keys
 from ..context import AgentContext
 from ..evidence import verified_findings
 from ..state import GraphState
+from .search import fill_candidates
 
-PAPER_CHARS = 24_000
-BATCH_CHARS = 10_000
+PAPER_CHARS = 14_000
+BATCH_CHARS = PAPER_CHARS
 
 
 def select_blocks(
     blocks: list[Block], ranked_ids: list[str], limit: int = PAPER_CHARS
 ) -> list[Block]:
-    """先保留首尾各四块，再按检索排名填充，最后恢复原文顺序。"""
+    """保留题名和摘要，优先方法、结果与局限，避免参考文献占据末尾名额。"""
     by_id = {b.id: b for b in blocks}
-    ends = [b.id for b in blocks[:4] + blocks[-4:]]
+    priority = [b.id for b in blocks[:2]]
+    for terms in (("results", "实验结果"), ("conclusion", "结论"), ("method", "方法")):
+        match = next(
+            (b for b in blocks[2:] if any(t in b.text[:140].casefold() for t in terms)), None
+        )
+        if match:
+            priority.append(match.id)
     chosen = set()
-    for block_id in dict.fromkeys(ends + ranked_ids):
+    for block_id in dict.fromkeys(priority + ranked_ids + list(by_id)):
         block = by_id.get(block_id)
         if block and len(block.text) <= limit:
             chosen.add(block_id)
@@ -41,11 +50,16 @@ def batches(blocks: list[Block]) -> Iterator[list[Block]]:
 
 async def obtain_reading(paper: Paper, ctx: AgentContext) -> Reading:
     request = ctx.request
-    if paper.abstract:
+    if not paper.local_file:
         result = await ctx.model.json(
             "read",
             prompts.RELEVANCE,
-            {"topic": request.topic, "focus": request.focus, "paper": paper.model_dump()},
+            {
+                "topic": request.topic,
+                "focus": request.focus,
+                "exclude": request.exclude,
+                "paper": paper.model_dump(),
+            },
             Relevance,
         )
         ctx.emit(
@@ -53,10 +67,38 @@ async def obtain_reading(paper: Paper, ctx: AgentContext) -> Reading:
         )
         if not result.relevant:
             return Reading(
-                paper_id=paper.id, level="unavailable", blocks=[], warnings=["摘要筛选不相关"]
+                paper_id=paper.id,
+                level="excluded",
+                blocks=[],
+                warnings=[result.reason],
             )
     ctx.check()
     return await ctx.tools.read(paper)
+
+
+async def extract_batch(paper: Paper, blocks: list[Block], ctx: AgentContext, start: int):
+    """回答反复截断时仅拆分未完成的批次，每次仍按本批原文逐条定位。"""
+    ctx.check()
+    try:
+        result = await ctx.model.json(
+            "read",
+            prompts.EXTRACT,
+            {
+                "paper": paper.title,
+                "level": "fulltext",
+                "blocks": [b.model_dump() for b in blocks],
+            },
+            Extraction,
+        )
+    except OutputLimitError:
+        if len(blocks) <= 1:
+            raise
+        middle = len(blocks) // 2
+        ctx.emit("retry", "read", "证据抽取回答被截断，已拆分当前批次")
+        first, left_notes = await extract_batch(paper, blocks[:middle], ctx, start)
+        second, right_notes = await extract_batch(paper, blocks[middle:], ctx, start + len(first))
+        return first + second, left_notes + right_notes
+    return verified_findings(paper.id, blocks, result.findings, start)
 
 
 async def extract(
@@ -76,18 +118,7 @@ async def extract(
 
     evidence, warnings = [], []
     for batch in batches(blocks):
-        ctx.check()
-        result = await ctx.model.json(
-            "read",
-            prompts.EXTRACT,
-            {
-                "paper": paper.title,
-                "level": reading.level,
-                "blocks": [b.model_dump() for b in batch],
-            },
-            Extraction,
-        )
-        accepted, rejected = verified_findings(paper.id, batch, result.findings, len(evidence))
+        accepted, rejected = await extract_batch(paper, batch, ctx, len(evidence))
         evidence.extend(e.model_dump() for e in accepted)
         warnings.extend(rejected)
         reading.analysed_blocks.extend(b.id for b in batch)
@@ -96,25 +127,59 @@ async def extract(
 
 async def read(state: GraphState, ctx: AgentContext) -> None:
     state["vector_mode"] = ctx.tools.vector_mode
-    for item in state["papers"]:
-        ctx.check()
-        paper = Paper.model_validate(item)
-        if paper.id in state["readings"]:
-            continue
-        reading = await obtain_reading(paper, ctx)
-        excluded = "摘要筛选不相关" in reading.warnings
-        if reading.blocks:
+    request = ctx.request
+    while True:
+        for item in list(state["papers"]):
+            ctx.check()
+            paper = Paper.model_validate(item)
+            saved = state["readings"].get(paper.id)
+            if saved and saved.get("level") == "fulltext" and saved.get("pdf_sha256"):
+                continue
+            if saved and any(e["paper_id"] == paper.id for e in state["evidence"]):
+                raise ValueError("旧检查点含未经全文核验的证据，请追加调研以重新获取 PDF")
+            reading = await obtain_reading(paper, ctx)
+            if reading.level != "fulltext" or not reading.blocks:
+                excluded = reading.level == "excluded"
+                reason = reading.warnings[-1] if reading.warnings else "未取得可读 PDF"
+                state["skipped_papers"].append(
+                    {
+                        "id": paper.id,
+                        "title": paper.title,
+                        "url": paper.url,
+                        "kind": "excluded" if excluded else "unavailable",
+                        "reason": reason,
+                        "keys": sorted(paper_keys(paper)),
+                        "round": state["round"],
+                    }
+                )
+                state["papers"].remove(item)
+                state["readings"].pop(paper.id, None)
+                status = "主题筛除" if excluded else "未取得全文"
+                ctx.save("read", f"{status}《{paper.title}》：{reason}", state)
+                continue
             ctx.check()
             evidence, rejected = await extract(paper, reading, ctx)
             state["evidence"].extend(evidence)
-            state["warnings"].extend(rejected)
-            message = f"已保存《{paper.title}》：{len(evidence)} 条证据"
-        else:
-            message = "摘要筛选结果已保存" if excluded else "材料不可读，已记录"
-        if not excluded:
-            state["warnings"].extend(reading.warnings)
-        state["readings"][paper.id] = reading.model_dump()
-        ctx.save("read", message, state)
+            state["warnings"].extend(rejected + reading.warnings)
+            state["readings"][paper.id] = reading.model_dump()
+            ctx.save("read", f"已保存《{paper.title}》：{len(evidence)} 条证据", state)
 
+        online = sum(p["id"] not in request.uploads for p in state["papers"])
+        if not request.include_online or online >= request.max_papers:
+            break
+        count = fill_candidates(state, ctx, state["plan"]["queries"], [], "read")
+        if not count:
+            break
+        ctx.save("read", f"补入 {count} 篇候选文献，继续核验全文", state)
+
+    if not state["papers"]:
+        if any(p["kind"] == "unavailable" for p in state["skipped_papers"]):
+            raise ValueError("未取得可核验的 PDF，已停止写作。可在网络恢复后继续检索，或上传全文。")
+        raise ValueError("候选文献均已被筛除。请查看筛选记录，调整检索范围或上传全文。")
+    state["reserve_papers"] = []
+    if request.include_online and online < request.max_papers:
+        state["warnings"].append(
+            f"核验通过 {online} 篇在线全文，少于设定上限 {request.max_papers} 篇，未使用摘要补足。"
+        )
     if not state["evidence"]:
         raise ValueError("未取得通过原文匹配检查的证据，已停止生成报告")

@@ -1,4 +1,4 @@
-"""节点可调用的四种工具。只将输入与结果摘要写入执行链路。"""
+"""调研节点可调用的工具。只将输入与结果摘要写入执行链路。"""
 
 import asyncio
 import json
@@ -7,7 +7,8 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from uuid import uuid4
 
-from ..reading import read_paper
+from ..chat.web_search import search_provider
+from ..reading import pdf_digest, read_paper
 from ..schemas import Paper, Reading, Request, Settings
 from ..sources import ScholarSearch
 from ..vectors import VectorIndex
@@ -78,6 +79,23 @@ class ResearchTools:
             lambda value: {"candidates": len(value[0]), "sources": value[1]},
         )
 
+    async def discover(self, queries: list[str]) -> tuple[list[Paper], list[dict]]:
+        request = self.request
+        if (
+            not request.include_online
+            or "arxiv" not in request.sources
+            or not search_provider(self.settings)
+        ):
+            return [], []
+        query = "site:arxiv.org " + " ".join(queries[:2])[:240]
+        return await self.call(
+            "联网检索论文",
+            "search",
+            {"query": query, "source": "arxiv"},
+            lambda: self.searcher.discover(query, request),
+            lambda value: {"candidates": len(value[0]), "sources": value[1]},
+        )
+
     async def read(self, paper: Paper) -> Reading:
         return await self.call(
             "论文获取与 PDF 解析",
@@ -96,6 +114,34 @@ class ResearchTools:
                 "warnings": value.warnings,
             },
         )
+
+    def verify_fulltexts(self, state: dict) -> None:
+        """恢复旧任务和归档前都要能从相同 PDF 回查每条引文。"""
+        blocks = {}
+        for item in state["papers"]:
+            paper = Paper.model_validate(item)
+            reading = state["readings"].get(paper.id, {})
+            path = (
+                self.root / "uploads" / paper.local_file
+                if paper.local_file
+                else self.root / "tasks" / self.task_id / "papers" / f"{paper.id}.pdf"
+            )
+            if reading.get("level") != "fulltext" or not reading.get("pdf_sha256"):
+                raise ValueError(f"《{paper.title}》缺少可核验的 PDF，请追加调研重新获取全文")
+            if not path.is_file() or pdf_digest(path) != reading["pdf_sha256"]:
+                raise ValueError(f"《{paper.title}》PDF 已丢失或变更，请恢复原件后继续")
+            for block in reading["blocks"]:
+                blocks[paper.id, block["id"]] = block
+        for evidence in state["evidence"]:
+            block = blocks.get((evidence["paper_id"], evidence["block_id"]))
+            if (
+                not block
+                or not block["page"]
+                or block["page"] != evidence["page"]
+                or not evidence["quote"].strip()
+                or evidence["quote"] not in block["text"]
+            ):
+                raise ValueError(f"证据 {evidence['id']} 无法在 PDF 原页定位，已停止生成报告")
 
     @property
     def vector_mode(self) -> str:

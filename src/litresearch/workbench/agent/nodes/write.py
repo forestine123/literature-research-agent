@@ -1,5 +1,6 @@
 """依据每章的证据白名单写作、审查和修订，合格章节逐节保存。"""
 
+import asyncio
 from collections import Counter
 
 from ... import prompts
@@ -8,7 +9,6 @@ from ..context import AgentContext
 from ..evidence import validate_claims, validate_review
 from ..report import render_report
 from ..state import GraphState, begin_supplement, can_supplement
-from .material import evidence_window
 
 MAX_REVISIONS = 2
 
@@ -109,7 +109,7 @@ async def write_frontmatter(state: GraphState, ctx: AgentContext) -> None:
         for paragraph in section["paragraphs"]
         for eid in paragraph["evidence_ids"]
     }
-    evidence = evidence_window(state, bound)
+    evidence = [e for e in state["evidence"] if not bound or e["id"] in bound]
     ids = {e["id"] for e in evidence}
     material = {
         "topic": ctx.request.topic,
@@ -117,7 +117,7 @@ async def write_frontmatter(state: GraphState, ctx: AgentContext) -> None:
         "sections": state["sections"],
         "evidence": evidence,
     }
-    feedback = []
+    feedback = state.get("frontmatter_issues", [])
     for _ in range(2):
         ctx.check()
         result = await ctx.model.json(
@@ -129,25 +129,32 @@ async def write_frontmatter(state: GraphState, ctx: AgentContext) -> None:
         )
         claims = [result.abstract, *result.introduction, *result.conclusion]
         validate_claims(claims, ids)
+        cited = {eid for claim in claims for eid in claim.evidence_ids}
         ctx.check()
         review = await ctx.model.json(
             "write",
             prompts.REVIEW_FRONTMATTER,
-            {"paragraphs": [c.model_dump() for c in claims], "evidence": evidence},
+            {
+                "paragraphs": [c.model_dump() for c in claims],
+                "evidence": [e for e in evidence if e["id"] in cited],
+            },
             Review,
             validator=lambda r: validate_review(r, len(claims)),
         )
         validate_review(review, len(claims))
         ctx.emit("review", "write", "摘要、引言与结论证据审查", review.model_dump())
         if review.approved:
+            state["frontmatter_issues"] = []
             state["frontmatter"] = result.model_dump()
             ctx.save("write", "摘要、引言与结论已生成并通过模型证据审查", state)
             return
         feedback = review.issues
+        state["frontmatter_issues"] = feedback
     state["warnings"].append("首尾内容未通过模型证据审查，采用已有分析的抽取式摘要与结论")
 
 
 async def write(state: GraphState, ctx: AgentContext) -> None:
+    await asyncio.to_thread(ctx.tools.verify_fulltexts, state)
     evidence = {e["id"]: e for e in state["evidence"]}
     corpus = corpus_context(state)
     for index, plan in enumerate(state["outline"]["sections"]):

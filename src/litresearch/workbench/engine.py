@@ -51,6 +51,8 @@ class Engine:
         self.stage = task["stage"]
         self.request = Request.model_validate(task["request"])
         self.state = restore_state(task["state"])
+        if self.stage == "write" and self.state["sections"] and not self.state.get("frontmatter"):
+            self.state["frontmatter_issues"] = store.last_frontmatter_issues(task_id)
         self.usage = store.latest_usage(task_id) or self.state["usage"]
         self.state["usage"] = self.usage
         self.settings = store.settings()
@@ -85,6 +87,8 @@ class Engine:
 
     async def run(self) -> None:
         try:
+            if "read" in self.state["done"]:
+                await asyncio.to_thread(self.tools.verify_fulltexts, self.state)
             self.state = await build_graph().ainvoke(
                 self.state,
                 config={"recursion_limit": len(STAGES) * self.request.max_rounds + 2},
@@ -93,6 +97,8 @@ class Engine:
             self.check()
             if self.state["done"] != list(STAGES) or not self.state.get("report"):
                 raise ValueError("调研阶段或报告不完整，已保留检查点")
+            await asyncio.to_thread(self.tools.verify_fulltexts, self.state)
+            self.check()
             # 将最终 done、用量和报告一起归档。写文件失败时恢复，无需重跑已完成的模型调用。
             (self.folder / "report.md").write_text(self.state["report"], encoding="utf-8")
             (self.folder / "report.json").write_text(

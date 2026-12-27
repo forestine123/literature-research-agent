@@ -1,5 +1,6 @@
 import asyncio
 
+import pymupdf
 import pytest
 from fastapi.testclient import TestClient
 
@@ -64,10 +65,14 @@ def test_session_api_isolation_and_pdf(tmp_path):
     first = store.create(Request(topic="第一会话"))
     second = store.create(Request(topic="第二会话"))
     paper = "a" * 16
-    store.checkpoint(first, {"papers": [{"id": paper}]}, "read")
+    store.checkpoint(
+        first, {"papers": [{"id": paper}], "readings": {paper: {"level": "fulltext"}}}, "read"
+    )
     folder = tmp_path / "tasks" / first / "papers"
     folder.mkdir(parents=True, exist_ok=True)
-    (folder / f"{paper}.pdf").write_bytes(b"%PDF-1.4\n")
+    with pymupdf.open() as doc:
+        doc.new_page().insert_text((72, 72), "Evidence source in the first session.")
+        doc.save(folder / f"{paper}.pdf")
     with TestClient(create_app(tmp_path)) as client:
         assert len(client.get("/api/sessions").json()) == 2
         assert client.put(f"/api/sessions/{first}", json={"title": "新名称"}).status_code == 200
@@ -145,7 +150,7 @@ def test_chat_uses_separate_voice_with_existing_model_config():
 
 
 def test_stop_chat_releases_session(tmp_path, monkeypatch):
-    async def slow_reply(*args,**kwargs):
+    async def slow_reply(*args, **kwargs):
         await asyncio.sleep(60)
 
     monkeypatch.setattr("litresearch.workbench.api.reply", slow_reply)

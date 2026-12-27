@@ -26,6 +26,8 @@ import {
   Check,
   Download,
   Square,
+  Pause,
+  Play,
   RotateCcw,
   ChevronRight,
   ExternalLink,
@@ -79,8 +81,6 @@ function blankResearch() {
     yearFrom: currentYear() - 9,
     yearTo: currentYear(),
     maxPapers: 5,
-    tokenBudget: 600000,
-    callBudget: 120,
     sources: [...allSources],
     exclude: "",
     required: false,
@@ -94,8 +94,6 @@ const {
   yearFrom,
   yearTo,
   maxPapers,
-  tokenBudget,
-  callBudget,
   sources,
   exclude,
   required,
@@ -152,8 +150,6 @@ const searchOptions = computed(() => ({
     .map((x) => x.trim())
     .filter(Boolean),
   fulltext_required: required.value,
-  token_budget: tokenBudget.value,
-  max_calls: callBudget.value,
 }));
 const topicForm = computed<TopicForm>(() => ({
   ...searchOptions.value,
@@ -172,8 +168,6 @@ const fieldLabels: Record<Field, string> = {
   sources: "来源",
   exclude: "排除词",
   required: "全文要求",
-  tokenBudget: "预算",
-  callBudget: "调用上限",
   selectedIds: "所选 PDF",
 };
 const fields = Object.keys(fieldLabels) as Field[];
@@ -225,7 +219,7 @@ function patchDraft(patch: Partial<Research>, versions: Map<Field, number>, undo
   const previous = Object.fromEntries(changed.map((key) => [key, research[key]]));
   Object.assign(research, patch);
   if (patch.focus !== undefined) showFocus.value = Boolean(patch.focus);
-  if (changed.some((key) => ["tokenBudget", "callBudget", "exclude", "required"].includes(key))) {
+  if (changed.some((key) => ["exclude", "required"].includes(key))) {
     showAdvanced.value = true;
     nextTick(() => document.querySelector(".advanced")?.scrollIntoView({ block: "nearest" }));
   }
@@ -260,8 +254,6 @@ function beginFormEdit() {
       sources: nextSources,
       exclude: changes.exclude?.join("，"),
       required: changes.fulltext_required,
-      tokenBudget: boundedInteger(changes.token_budget, 1000, 1000000),
-      callBudget: boundedInteger(changes.max_calls, 5, 200),
       selectedIds,
     };
     const kept = fields.filter((key) => patch[key] != null && revisions.get(key) !== versions.get(key));
@@ -313,13 +305,14 @@ const labels: Record<string, string> = {
   completed: "已完成",
   failed: "待处理",
   interrupted: "已中断",
-  cancelled: "已停止",
+  paused: "已暂停",
+  cancelled: "已取消",
   cancelling: "正在停止",
 };
 const levels: Record<string, string> = {
   abstract: "摘要阅读",
   fulltext: "全文已解析",
-  unavailable: "未读取",
+  unavailable: "未取得全文",
 };
 const state = computed(() => current.value?.state || {});
 const chat = ref<InstanceType<typeof ChatPane> | null>(null);
@@ -386,8 +379,12 @@ function selectReportText(event: Event) {
 const working = computed(() =>
   ["running", "queued", "cancelling"].includes(current.value?.status || ""),
 );
-const rendered = computed(() =>
-  DOMPurify.sanitize(
+function pdfUrl(paperId: string, page?: number) {
+  const path = "/api/tasks/" + current.value?.id + "/papers/" + paperId + "/pdf";
+  return page ? path + "#page=" + page : path;
+}
+const rendered = computed(() => {
+  const body = DOMPurify.sanitize(
     marked.parse(
       (state.value.report || "")
         .replaceAll("摘要/示例段落", "摘要")
@@ -398,9 +395,30 @@ const rendered = computed(() =>
             `<a href="#${id}" data-evidence="${id}" title="${id}">[证据 ${state.value.evidence?.findIndex((e: Data) => e.id === id) + 1 || id}]</a>`,
         ),
     ) as string,
-    { FORBID_TAGS: ["img", "iframe", "video", "audio", "source", "style"] },
-  ),
-);
+    { RETURN_DOM: true, FORBID_TAGS: ["img", "iframe", "video", "audio", "source", "style"] },
+  );
+  // 仅在工作台视图中连接本机 PDF，导出的文件不依赖本地服务地址。
+  if (!(body instanceof HTMLElement)) return "";
+  const table = Array.from(body.querySelectorAll("table")).find(
+    (t) => t.tHead?.rows[0]?.cells[2]?.textContent?.trim() === "阅读层级",
+  );
+  if (table?.tBodies[0]) {
+    table.classList.add("reading-coverage");
+    for (const row of Array.from(table.tBodies[0].rows)) {
+      const paper = state.value.papers?.[row.sectionRowIndex];
+      if (!paper || state.value.readings?.[paper.id]?.level !== "fulltext") continue;
+      const link = document.createElement("a");
+      link.href = pdfUrl(paper.id);
+      link.target = "_blank";
+      link.rel = "noopener";
+      link.className = "original-pdf";
+      link.textContent = "查看 PDF";
+      link.setAttribute("aria-label", "查看 PDF · " + paper.title);
+      row.cells[2]?.replaceChildren(link);
+    }
+  }
+  return body.innerHTML;
+});
 const totals = computed(
   () =>
     Object.values(state.value.usage || {}).reduce(
@@ -503,13 +521,7 @@ function showDraft(project: ProjectData) {
     );
     Object.assign(research, restored);
     showFocus.value = Boolean(restored.focus);
-    const defaults = blankResearch();
-    showAdvanced.value = Boolean(
-      restored.exclude ||
-      restored.required ||
-      restored.tokenBudget !== defaults.tokenBudget ||
-      restored.callBudget !== defaults.callBudget,
-    );
+    showAdvanced.value = Boolean(restored.exclude || restored.required);
   }
   draftDialogue.value = {
     turns: state?.turns || [],
@@ -775,8 +787,6 @@ async function continueResearch() {
     uploads: files,
     selectedIds: files.map((file) => file.id),
     required: request.fulltext_required,
-    tokenBudget: request.token_budget,
-    callBudget: request.max_calls,
     exclude: request.exclude.join(","),
   };
   await action(async () => {
@@ -823,10 +833,12 @@ async function resume() {
     await refreshList();
   });
 }
-async function stop() {
+async function controlTask(command: "pause" | "cancel") {
+  const id = current.value!.id;
   await action(async () => {
-    await api("/tasks/" + current.value!.id + "/cancel", { method: "POST" });
-    await refreshTask(current.value!.id);
+    await api("/tasks/" + id + "/" + command, { method: "POST" });
+    await refreshTask(id);
+    await refreshList();
   });
 }
 function openSettings() {
@@ -1251,22 +1263,6 @@ onUnmounted(() => {
                   <SlidersHorizontal :size="15" />高级选项<ChevronDown :size="15" />
                 </button>
                 <div v-if="showAdvanced" class="advanced settings-grid">
-                  <label
-                    >Token 预算<input
-                      type="number"
-                      min="1000"
-                      max="1000000"
-                      required
-                      v-model.number="tokenBudget"
-                  /></label>
-                  <label
-                    >模型调用上限<input
-                      type="number"
-                      min="5"
-                      max="200"
-                      required
-                      v-model.number="callBudget"
-                  /></label>
                   <label v-if="sources.length"
                     >排除词<input v-model="exclude" placeholder="用逗号分隔"
                   /></label>
@@ -1340,14 +1336,33 @@ onUnmounted(() => {
             <div class="actions">
               <button
                 v-if="working"
-                class="secondary"
-                @click="stop"
-                :disabled="busy || current.status === 'cancelling'"
+                class="secondary task-control"
+                aria-label="暂停调研"
+                @click="controlTask('pause')"
+                :disabled="busy"
               >
-                <Square :size="13" />停止
+                <Pause :size="14" /><span>暂停</span>
               </button>
               <button
-                v-if="['failed', 'interrupted', 'cancelled'].includes(current.status)"
+                v-if="current.status === 'paused'"
+                class="primary task-control"
+                aria-label="继续调研"
+                @click="resume"
+                :disabled="busy"
+              >
+                <Play :size="14" /><span>继续</span>
+              </button>
+              <button
+                v-if="working || current.status === 'paused'"
+                class="secondary task-control cancel-task"
+                aria-label="取消调研"
+                @click="controlTask('cancel')"
+                :disabled="busy"
+              >
+                <Square :size="13" /><span>取消</span>
+              </button>
+              <button
+                v-if="['failed', 'interrupted'].includes(current.status) || (current.status === 'cancelled' && current.error)"
                 class="primary"
                 @click="resume"
                 :disabled="busy"
@@ -1372,6 +1387,11 @@ onUnmounted(() => {
                   >
                   <a v-if="state.report" :href="'/api/tasks/' + current.id + '/export/html'">HTML</a>
                   <a
+                    v-if="current.status === 'completed' && state.papers?.some((p: Data) => state.readings?.[p.id]?.level === 'fulltext')"
+                    :href="'/api/tasks/' + current.id + '/export/sources'"
+                    >原文 PDF（ZIP）</a
+                  >
+                  <a
                     v-if="current.status === 'completed'"
                     :href="'/api/tasks/' + current.id + '/export/json'"
                     >JSON</a
@@ -1381,7 +1401,7 @@ onUnmounted(() => {
             </div>
           </div>
           <RunStatus
-            v-if="working"
+            v-if="working || current.status === 'paused' || current.status === 'cancelled'"
             :task="current"
             :events="events"
             :connection="connection"
@@ -1470,8 +1490,11 @@ onUnmounted(() => {
                     <div class="paper-tags">
                       <span>{{ paper.year || "年份未知" }}</span
                       ><span v-for="source in paper.sources">{{ source }}</span
+                      ><span v-if="paper.web_discovered">联网检索</span
                       ><span class="level">{{
-                        levels[state.readings?.[paper.id]?.level] || "等待读取"
+                        state.readings?.[paper.id]?.warnings?.includes("摘要筛选不相关")
+                          ? "已筛除（主题不符）"
+                          : levels[state.readings?.[paper.id]?.level] || "等待读取"
                       }}</span>
                     </div>
                     <h3>
@@ -1493,16 +1516,22 @@ onUnmounted(() => {
                       <a
                         v-if="state.readings?.[paper.id]?.level === 'fulltext'"
                         class="text-button"
-                        :href="'/api/tasks/' + current.id + '/papers/' + paper.id + '/pdf'"
+                        :href="pdfUrl(paper.id)"
                         target="_blank"
                         rel="noopener"
                         ><FileText :size="14" /> 查看原文 PDF</a
+                      >
+                      <a
+                        v-if="state.readings?.[paper.id]?.level === 'fulltext'"
+                        class="text-button"
+                        :href="pdfUrl(paper.id) + '?download=true'"
+                        ><Download :size="14" /> 下载全文</a
                       >
                       <button class="text-button" @click="chat?.focusOn('paper', paper.id, paper.title)">
                         问这篇论文
                       </button>
                       <span>相关度 {{ paper.score }}</span
-                      ><span v-if="state.readings?.[paper.id]"
+                      ><span v-if="state.readings?.[paper.id]?.blocks?.length"
                         >分析 {{ state.readings[paper.id].analysed_blocks.length }} /
                         {{ state.readings[paper.id].blocks.length }} 块</span
                       >
@@ -1512,7 +1541,14 @@ onUnmounted(() => {
                     </p>
                   </div>
                 </div>
-                <p v-if="!state.papers?.length" class="muted">尚未取得文献。</p></template
+                <details v-if="state.skipped_papers?.length" class="skipped-papers">
+                  <summary>未纳入的候选文献（{{ state.skipped_papers.length }}）</summary>
+                  <article v-for="item in state.skipped_papers" :key="item.id">
+                    <strong>{{ item.title }}</strong>
+                    <p>{{ item.kind === "excluded" ? "主题筛除" : "未取得全文" }} · {{ item.reason }}</p>
+                  </article>
+                </details>
+                <p v-if="!state.papers?.length" class="muted">尚未取得可用全文。</p></template
               >
               <template v-if="tab === 'evidence'"
                 ><div class="panel-title">
@@ -1538,6 +1574,14 @@ onUnmounted(() => {
                 >
                   <small>{{ hitTitle(hit) }} · {{ hit.block_id }}</small>
                   <p>{{ hit.text }}</p>
+                  <a
+                    v-if="hit.page && state.readings?.[hit.paper_id]?.level === 'fulltext'"
+                    :href="pdfUrl(hit.paper_id, hit.page)"
+                    class="text-button"
+                    target="_blank"
+                    rel="noopener"
+                    ><FileText :size="14" /> 原文第 {{ hit.page }} 页</a
+                  >
                   <button
                     class="text-button"
                     @click="
@@ -1565,7 +1609,15 @@ onUnmounted(() => {
                   <h4>{{ e.claim }}</h4>
                   <blockquote>{{ e.quote }}</blockquote>
                   <footer>
-                    <span>语义支持待核验</span>
+                    <a
+                      v-if="e.page && state.readings?.[e.paper_id]?.level === 'fulltext'"
+                      :href="pdfUrl(e.paper_id, e.page)"
+                      class="text-button"
+                      target="_blank"
+                      rel="noopener"
+                      ><FileText :size="14" /> 原文第 {{ e.page }} 页</a
+                    >
+                    <span v-else>语义支持待核验</span>
                     <button class="text-button" @click="chat?.focusOn('evidence', e.id, e.claim)">
                       问这条证据
                     </button>
@@ -1645,6 +1697,10 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+.skipped-papers { padding: 16px 0; font-size: 14px; }
+.skipped-papers summary { cursor: pointer; font-weight: 600; }
+.skipped-papers article { padding: 14px 0; line-height: 1.6; }
+.skipped-papers p { margin: 4px 0 0; color: var(--muted); }
 .draft-saving {
   font-size: 13px;
   color: var(--muted);

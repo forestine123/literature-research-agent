@@ -74,13 +74,13 @@ def test_shared_supplement_budget(options, expected):
     assert can_supplement(state, request) is expected
 
 
-def test_long_paper_uses_hit_order_and_fills_shorter_blocks_before_sorting():
+def test_long_paper_uses_hit_order_and_skips_reference_tail():
     blocks = [Block(id=f"p{i}", text="x" * 10) for i in range(14)]
     blocks[5].text = "x" * 15
     blocks[6].text = "x" * 5
     selected = select_blocks(blocks, ["p9", "missing", "p9", "p5", "p4", "p6"], limit=95)
-    assert [b.id for b in selected] == [f"p{i}" for i in (0, 1, 2, 3, 6, 9, 10, 11, 12, 13)]
-    assert sum(len(b.text) for b in selected) == 95
+    assert [b.id for b in selected] == [f"p{i}" for i in (0, 1, 2, 3, 4, 5, 6, 7, 9)]
+    assert sum(len(b.text) for b in selected) == 90
     blocks = [Block(id=str(i), text="x" * 5000) for i in range(5)]
     assert [len(batch) for batch in batches(blocks)] == [2, 2, 1]
 
@@ -99,7 +99,7 @@ def test_live_pipeline_with_mock_services_and_local_index(tmp_path, research_ser
         assert state["usage"]["search"]["calls"] == 1 and state["vector_mode"] == "lexical_hash"
         assert store.settings().embedding_provider == ""
         results = client.get(f"/api/tasks/{tid}/evidence/search", params={"q": "证据定位"})
-        assert results.status_code == 200 and results.json()[0]["block_id"] == "abstract"
+        assert results.status_code == 200 and results.json()[0]["block_id"] == "p1-b1"
         assert [e["stage"] for e in store.events(tid) if e["kind"] == "stage"] == list(STAGES)
         folder = tmp_path / "tasks" / tid
         assert json.loads((folder / "report.json").read_text(encoding="utf-8")) == state
@@ -169,7 +169,7 @@ def test_supplement_query_survives_failed_search(tmp_path):
 
 
 def test_uploaded_pdf_uses_real_parser_and_metered_mock_model(tmp_path):
-    """仅替换模型 HTTP 响应。真实解析合成 PDF，测试审查、重试、预算和禁止外搜。"""
+    """仅替换模型 HTTP 响应。真实解析合成 PDF，测试审查、重试、用量和禁止外搜。"""
     upload_id = "a" * 32
     material = "Our method retains the original passage for each citation."
     uploads = tmp_path / "uploads"
@@ -252,7 +252,9 @@ def test_uploaded_pdf_uses_real_parser_and_metered_mock_model(tmp_path):
     assert state["sections"][0]["model_reviewed"] and eid in state["report"]
     assert calls.count("Outline") == 2 and calls.count("Plan") == 1
     assert state["usage"]["outline"]["calls"] == 2
-    assert sum(item["budget_tokens"] for item in state["usage"].values()) == 7 * len(calls)
+    assert sum(
+        item["input_tokens"] + item["output_tokens"] for item in state["usage"].values()
+    ) == 7 * len(calls)
     assert [
         e["detail"]["tool"]
         for e in store.events(tid)

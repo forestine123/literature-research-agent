@@ -129,7 +129,8 @@ def test_fifteen_papers_complete_real_graph(tmp_path, monkeypatch, research_serv
         papers = [
             Paper(
                 id=f"{i:016x}",
-                title=f"研究方法与证据定位{i}",
+                title=f"Study of evidence {i}",
+                pdf_url=f"https://example.org/Study of evidence {i}",
                 source="arxiv",
                 year=2024,
                 abstract=f"材料{i}通过保留论文原文来研究证据定位。",
@@ -259,6 +260,7 @@ def test_large_corpus_validates_visible_ids_and_resumes_old_sections():
 
     context = SimpleNamespace(
         model=RecordingModel(),
+        tools=SimpleNamespace(verify_fulltexts=lambda _: None),
         request=Request(topic="证据定位", max_papers=15),
         check=lambda: None,
         save=lambda *args: None,
@@ -268,7 +270,7 @@ def test_large_corpus_validates_visible_ids_and_resumes_old_sections():
     state["analysis"] = {"claims": [old_claim]}
     asyncio.run(outline(state, context))
     asyncio.run(write(state, context))
-    assert calls == [Analysis, Analysis, Outline, Section, Review, FrontMatter, Review]
+    assert calls == [Analysis, Outline, Section, Review, FrontMatter, Review]
     assert state["sections"][0]["paragraphs"] == [old_claim]
     assert f"[{old_id}]" in state["report"] and f"[{hidden}]" in state["report"]
     assert len(state["evidence"]) == 300

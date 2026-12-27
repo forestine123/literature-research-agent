@@ -25,6 +25,8 @@ from reportlab.platypus import (
     TableStyle,
 )
 
+from .agent.report import reading_label
+
 
 def publication_markdown(state):
     """仅整理阅读版；原始报告与证据数据保持完整，未知引用不静默丢弃。"""
@@ -319,12 +321,7 @@ def report_pdf(task):
             chart.add(String(395, y, str(count), fontName=font, fontSize=10))
         coverage += [chart, p("图 1  各候选文献保留的证据条数（不是质量评分或实验性能）。", small)]
         for i, paper in enumerate(papers):
-            level = state.get("readings", {}).get(paper["id"], {}).get("level", "unavailable")
-            label = {
-                "fulltext": "取得全文",
-                "abstract": "仅摘要",
-                "unavailable": "未纳入或不可读",
-            }.get(level, level)
+            label = reading_label(state.get("readings", {}).get(paper["id"], {}))
             coverage.append(p(f"P{i + 1} · {paper['title']} · {label}", small))
     tokens = (
         MarkdownIt("commonmark", {"html": False}).enable("table").parse(publication_markdown(state))

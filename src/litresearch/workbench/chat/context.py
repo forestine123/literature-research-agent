@@ -249,9 +249,14 @@ def prepare_context(task: dict, messages: list[dict], question: str, scope=None)
                 "position": position,
                 "role": "external_source",
                 "cited_in": references.get(p["id"], []),
-                **{k: p.get(k) for k in ("id", "title", "year", "doi", "source", "sources")},
+                **{
+                    k: p.get(k)
+                    for k in ("id", "title", "year", "doi", "source", "sources", "web_discovered")
+                },
                 "authors": p.get("authors", [])[:12],
-                "reading_level": reading.get("level"),
+                "reading_level": "excluded"
+                if "摘要筛选不相关" in reading.get("warnings", [])
+                else reading.get("level"),
                 "reading_notes": reading.get("warnings", [])[:4],
                 "analysed_blocks": len(reading.get("analysed_blocks", [])),
                 "total_blocks": len(reading.get("blocks", [])),
@@ -268,6 +273,10 @@ def prepare_context(task: dict, messages: list[dict], question: str, scope=None)
             "report_ready": bool(state.get("report")),
             "reused_material": bool(state.get("source_task_id") or state.get("reused_from")),
         },
+        "skipped_papers": [
+            {k: p.get(k) for k in ("title", "kind", "reason")}
+            for p in state.get("skipped_papers", [])[:15]
+        ],
         "done": state.get("done", []),
         "round": state.get("round", 0),
         "plan": state.get("plan", {}),
@@ -289,7 +298,7 @@ def prepare_context(task: dict, messages: list[dict], question: str, scope=None)
         "usage": state.get("usage", {}),
         "gaps": state.get("analysis", {}).get("gaps", [])[:8],
         "analysis_claims": state.get("analysis", {}).get("claims", [])[:8],
-        "subtopics": [a["subtopic"] for a in state.get("subanalyses", [])],
+        "subtopics": state.get("plan", {}).get("subtopics", []),
     }
     if reviewing:
         progress = {k: progress[k] for k in ("stage", "done", "limits", "gaps", "artifacts")}

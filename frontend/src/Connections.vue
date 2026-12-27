@@ -144,9 +144,9 @@ function add(preset: (typeof presets)[number]) {
     api_key: "",
     model: "",
     json_mode: true,
-    max_output_tokens: 8192,
-    timeout: 90,
-    thinking: "auto",
+    max_output_tokens: preset.base_url === "https://api.deepseek.com" ? 32768 : 8192,
+    timeout: preset.base_url === "https://api.deepseek.com" ? 180 : 90,
+    thinking: preset.base_url === "https://api.deepseek.com" ? "disabled" : "auto",
   };
   select(id);
 }
@@ -428,7 +428,7 @@ onUnmounted(() => window.removeEventListener("beforeunload", unload));
                   >最大输出 tokens<input
                     type="number"
                     min="256"
-                    max="16384"
+                    max="65536"
                     v-model.number="provider.max_output_tokens"
                 /></label>
                 <label
@@ -496,8 +496,8 @@ onUnmounted(() => window.removeEventListener("beforeunload", unload));
             <h2>文献与向量</h2>
             <div class="settings-grid">
               <label class="full">
-                选题联网搜索
-                <select v-model="selectedSearch" aria-label="选题联网搜索">
+                选题与文献联网搜索
+                <select v-model="selectedSearch" aria-label="选题与文献联网搜索">
                   <option value="">自动使用可用的 DeepSeek 服务</option>
                   <option value="disabled">不使用网页搜索</option>
                   <option v-for="[id, p] in searchServices" :key="id" :value="id">

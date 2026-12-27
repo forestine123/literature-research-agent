@@ -8,6 +8,7 @@ from ..schemas import (
     PAPER_LIMIT,
     PaperCount,
     Record,
+    ResearchOptions,
     Source,
     current_year,
     default_start_year,
@@ -31,7 +32,7 @@ class Upload(Record):
     name: str = Field(min_length=1, max_length=500)
 
 
-class Form(Record):
+class Form(ResearchOptions):
     sources: list[Source] = Field(
         default_factory=lambda: ["arxiv", "openalex", "semantic_scholar"], max_length=3
     )
@@ -39,8 +40,6 @@ class Form(Record):
     max_papers: int | float | None = 5
     exclude: list[str] = Field(default_factory=list, max_length=20)
     fulltext_required: bool = False
-    token_budget: int = Field(default=600000, ge=1000, le=1000000)
-    max_calls: int = Field(default=120, ge=5, le=200)
     uploads: list[Upload] = Field(default_factory=list, max_length=PAPER_LIMIT)
     selected_upload_ids: list[str] | None = Field(default=None, max_length=PAPER_LIMIT)
 
@@ -102,8 +101,6 @@ class Changes(Record):
     max_papers: PaperCount | None = None
     exclude: list[str] | None = Field(default=None, max_length=20)
     fulltext_required: bool | None = None
-    token_budget: int | None = Field(default=None, ge=1000, le=1000000)
-    max_calls: int | None = Field(default=None, ge=5, le=200)
     upload_ids: list[str] | None = Field(default=None, max_length=PAPER_LIMIT)
 
 
@@ -126,7 +123,7 @@ class SearchIntent(Record):
 
 
 def resolve_changes(intent: SearchIntent, draft: TopicInput) -> dict:
-    """先处理上一轮选择，再叠加本次指令。网页不会参与修改预算、来源或附件。"""
+    """先处理上一轮选择，再叠加本次指令。网页不会参与修改来源或附件。"""
     changes = intent.changes.model_dump(exclude_none=True)
     if intent.action in {"chat", "discuss"}:
         if intent.action == "chat" and not intent.answer:

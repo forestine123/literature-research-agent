@@ -33,13 +33,16 @@ const heading = computed(
       completed: "调研成果已就绪",
       failed: "任务暂停，需要处理",
       interrupted: "服务中断，进度已保留",
-      cancelled: "已停止，已有成果已保留",
+      paused: "调研已暂停",
+      cancelled: "调研已取消",
       cancelling: "正在停止，等待当前步骤结束",
       queued: "任务已排队，准备开始",
     })[props.task.status as string] || `正在${names[props.task.stage] || "调研"}`,
 );
 const detail = computed(() => {
   if (props.task.status === "completed") return "可以阅读报告、回查原文，或在右侧继续聊这个课题。";
+  if (props.task.status === "paused") return "已保存进度，继续时会从最近的检查点开始。";
+  if (props.task.status === "cancelled") return "已完成的材料仍可查看。";
   if (!active.value) return props.task.error || "可以从已有检查点继续，详细记录保留在执行链路中。";
   if (props.connection === "reconnecting")
     return "进度连接暂时中断，正在重连并查询任务状态；不代表任务已停止。";

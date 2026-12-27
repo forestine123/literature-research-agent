@@ -24,8 +24,6 @@ export type TopicForm = {
   max_papers: number;
   exclude: string[];
   fulltext_required: boolean;
-  token_budget: number;
-  max_calls: number;
   uploads: { id: string; name: string }[];
   selected_upload_ids: string[];
 };

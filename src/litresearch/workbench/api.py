@@ -23,11 +23,11 @@ from .chat.web_search import is_official
 from .conversation import reply, resolve_scope
 from .discussions import discussion_router, stream_response
 from .engine import Engine
-from .exporting import report_html
+from .exporting import pdf_filename, report_html, source_archive
 from .model import ModelClient, ModelError, endpoint, list_models
 from .pdf_export import report_pdf
 from .projects import TaskCreation, projects_router
-from .reading import MAX_BYTES
+from .reading import MAX_BYTES, pdf_digest
 from .runtime_log import log
 from .schemas import (
     MIN_YEAR,
@@ -51,6 +51,7 @@ def create_app(root=None):
     root = Path(root or os.environ.get("LITRESEARCH_DATA", "data"))
     store = Store(root)
     running, cancels = {}, {}
+    stopping: dict[str, str] = {}
     chats = {}
     live_chats = {}
     topic_requests = set()
@@ -119,7 +120,10 @@ def create_app(root=None):
         background = asyncio.create_task(engine.run())
         running[task_id] = background
 
-        def finished(_):
+        def finished(job):
+            target = stopping.pop(task_id, None)
+            if target and job.cancelled():
+                finish_control(task_id, target)
             running.pop(task_id, None)
             cancels.pop(task_id, None)
 
@@ -416,26 +420,51 @@ def create_app(root=None):
                 continue
         return {**current, "upload_files": attached}
 
+    def finish_control(task_id: str, target: str):
+        # 未完成的网络请求可能被丢弃，只沿用最近一次完整检查点。
+        current = store.get(task_id)
+        if current["status"] in {"completed", "failed"}:
+            return
+        message = (
+            "已暂停，进度已保存" if target == "paused" else "调研已取消，已完成的材料保留在本项目"
+        )
+        store.status(task_id, target)
+        store.event(task_id, target, current["stage"], message)
+
+    async def control(task_id: str, target: str):
+        current = task(task_id)
+        status = current["status"]
+        if status == target:
+            return {"status": target}
+        if target == "cancelled" and status == "paused":
+            finish_control(task_id, target)
+            return {"status": target}
+        job = running.get(task_id)
+        if not job or job.done() or task_id in stopping or status != "running":
+            raise HTTPException(409, "任务当前无法执行该操作")
+        stopping[task_id] = target
+        job.cancel()
+        await asyncio.gather(job, return_exceptions=True)
+        return {"status": store.get(task_id)["status"]}
+
+    @app.post("/api/tasks/{task_id}/pause")
+    async def pause(task_id: str):
+        return await control(task_id, "paused")
+
     @app.post("/api/tasks/{task_id}/resume")
     async def resume(task_id: str):
-        task(task_id)
+        current = task(task_id)
+        if current["status"] == "cancelled" and not current.get("error"):
+            raise HTTPException(409, "调研已取消，可通过追加调研开始新版本")
         launch(task_id)
         return {"ok": True}
 
     @app.post("/api/tasks/{task_id}/cancel")
     async def cancel(task_id: str):
-        current = task(task_id)
-        signal = cancels.get(task_id)
-        if not signal:
-            raise HTTPException(409, "任务当前未运行")
-        signal.set()
-        store.status(task_id, "cancelling")
-        store.event(task_id, "cancelling", current["stage"], "将在当前工具调用结束后停止")
-        return {"ok": True}
+        return await control(task_id, "cancelled")
 
-    @app.get("/api/tasks/{task_id}/papers/{paper_id}/pdf")
-    def paper_pdf(task_id: str, paper_id: str):
-        current = task(task_id)
+    def source_path(current, paper_id):
+        task_id = current["id"]
         paper = next((p for p in current["state"].get("papers", []) if p["id"] == paper_id), None)
         if not paper or not re.fullmatch(r"[a-f0-9]{16,32}", paper_id):
             raise HTTPException(404, "论文不存在")
@@ -448,8 +477,21 @@ def create_app(root=None):
             path = root / "tasks" / task_id / "papers" / f"{paper_id}.pdf"
         if not path.is_file():
             raise HTTPException(404, "没有本地全文，请打开原始来源")
+        reading = current["state"].get("readings", {}).get(paper_id, {})
+        if reading.get("level") != "fulltext":
+            raise HTTPException(404, "该文献未取得可读全文")
+        if reading.get("pdf_sha256") and pdf_digest(path) != reading["pdf_sha256"]:
+            raise HTTPException(409, "PDF 文件与调研时不一致，请恢复原文件")
+        return path, paper
+
+    @app.get("/api/tasks/{task_id}/papers/{paper_id}/pdf")
+    def paper_pdf(task_id: str, paper_id: str, download: bool = False):
+        path, paper = source_path(task(task_id), paper_id)
         return FileResponse(
-            path, media_type="application/pdf", headers={"Content-Disposition": "inline"}
+            path,
+            media_type="application/pdf",
+            filename=pdf_filename(paper),
+            content_disposition_type="attachment" if download else "inline",
         )
 
     @app.get("/api/tasks/{task_id}/events")
@@ -469,7 +511,7 @@ def create_app(root=None):
                     yield f"id: {cursor}\nevent: progress\ndata: {json.dumps(event, ensure_ascii=False)}\n\n"
                 status = store.get(task_id)["status"]
                 if (
-                    status in ("completed", "failed", "interrupted", "cancelled")
+                    status in ("completed", "failed", "interrupted", "paused", "cancelled")
                     and len(rows) < 300
                 ):
                     yield f"event: done\ndata: {json.dumps({'status': status})}\n\n"
@@ -486,6 +528,20 @@ def create_app(root=None):
         current = task(task_id)
         if current["status"] != "completed":
             raise HTTPException(409, "报告尚未完成")
+        if format == "sources":
+            state = current["state"]
+            sources = [
+                source_path(current, p["id"])
+                for p in state.get("papers", [])
+                if state.get("readings", {}).get(p["id"], {}).get("level") == "fulltext"
+            ]
+            if not sources:
+                raise HTTPException(404, "没有已核验的全文 PDF")
+            return StreamingResponse(
+                source_archive(sources),
+                media_type="application/zip",
+                headers={"Content-Disposition": 'attachment; filename="research-sources.zip"'},
+            )
         if format == "md":
             return Response(
                 current["state"]["report"],

@@ -1,10 +1,50 @@
-"""规划查询、取得候选文献并按预算合并。"""
+"""检索、合并与补位。候选缓存在图状态，只有入选论文计入篇数。"""
 
 from ... import prompts
 from ...schemas import Paper, Plan
 from ...sources import in_period, select
 from ..context import AgentContext
 from ..state import GraphState
+
+
+def record_sources(state, ctx, notes, stage):
+    state["diagnostics"].extend(notes)
+    for note in notes:
+        message = f"{note['source']}：{note['status']}，{note['count']} 篇"
+        if note.get("verification"):
+            message += f"，经 {note['verification']} 核验"
+        if note.get("excluded_by_year"):
+            message += f"，已排除 {note['excluded_by_year']} 篇年份不明或超出范围的文献"
+        ctx.emit("source", stage, message, note)
+
+
+def fill_candidates(state: GraphState, ctx: AgentContext, queries, found, stage):
+    """按轮次限制补位次数，使用已去重的候补论文填充空缺。"""
+    request = ctx.request
+    existing = [Paper.model_validate(p) for p in state["papers"]]
+    local = [p for p in existing if p.id in request.uploads]
+    online = [p for p in existing if p.id not in request.uploads and in_period(p, request)]
+    pool = [Paper.model_validate(p) for p in state["reserve_papers"]] + found
+    ignored = {key for item in state["skipped_papers"] for key in item["keys"]}
+    extra = min(10, 2 * request.max_papers)
+    current_round = state["round"] + (stage == "search")
+    remaining = (
+        request.max_papers
+        + extra
+        - sum(p["round"] == current_round for p in state["skipped_papers"])
+    )
+    if remaining <= len(online):
+        state["reserve_papers"] = []
+        return 0
+
+    ranked = select(online + pool, request, queries, limit=remaining, ignored=ignored)
+    seen = {p.id for p in online}
+    available = [p for p in ranked if p.id not in seen]
+    slots = min(request.max_papers, remaining) - len(online)
+    added = available[:slots]
+    state["papers"] = [p.model_dump() for p in local + online + added]
+    state["reserve_papers"] = [p.model_dump() for p in available[slots:][:extra]]
+    return len(added)
 
 
 async def search(state: GraphState, ctx: AgentContext) -> None:
@@ -16,30 +56,26 @@ async def search(state: GraphState, ctx: AgentContext) -> None:
 
     ctx.check()
     queries = state["next_queries"] or state["plan"]["queries"]
-    existing = [Paper.model_validate(p) for p in state["papers"]]
-    # 本地材料按上传 ID 保留，只有在线结果参加年份筛选、去重与补检索。
-    local = [p for p in existing if p.id in request.uploads]
-    if request.uploads and not local:
-        local = list({p.id: p for p in ctx.tools.uploads()}.values())
-    online = [p for p in existing if p.id not in request.uploads and in_period(p, request)]
+    if request.uploads and not any(p["id"] in request.uploads for p in state["papers"]):
+        local = {p.id: p for p in ctx.tools.uploads()}
+        state["papers"].extend(p.model_dump() for p in local.values())
     if request.include_online:
         found, notes = await ctx.tools.search(queries)
         ctx.check()
-        state["diagnostics"].extend(notes)
-        for note in notes:
-            message = f"{note['source']}：{note['status']}，{note['count']} 篇"
-            if note.get("excluded_by_year"):
-                message += f"，已排除 {note['excluded_by_year']} 篇年份不明或超出范围的文献"
-            ctx.emit("source", "search", message, note)
-
-        seen = {p.id for p in online}
-        added = [p for p in select(online + found, request, queries) if p.id not in seen]
-        online = (online + added)[: request.max_papers]
-        if not online and local:
+        record_sources(state, ctx, notes, "search")
+        # 联网搜索与学术检索共同提供首批候选，用户关闭或未选 arXiv 时不发网页请求。
+        denied = any(
+            n["source"] == "arxiv" and n["status"] in ("http_401", "http_403") for n in notes
+        )
+        if not denied:
+            discovered, web_notes = await ctx.tools.discover(queries)
+            ctx.check()
+            record_sources(state, ctx, web_notes, "search")
+            found.extend(discovered)
+        fill_candidates(state, ctx, queries, found, "search")
+        if request.uploads and all(p["id"] in request.uploads for p in state["papers"]):
             state["warnings"].append("在线检索未获得可用文献，本次分析只使用所选 PDF。")
-    merged = local + online
-    if not merged:
+    if not state["papers"]:
         raise ValueError("没有可用论文。请查看来源状态、调整检索词或上传 PDF 后创建任务。")
-    state["papers"] = [p.model_dump() for p in merged]
     state["round"] += 1
     state["next_queries"] = []
