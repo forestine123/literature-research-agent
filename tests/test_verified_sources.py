@@ -356,7 +356,7 @@ def test_no_abstract_report_when_all_candidates_fail(tmp_path, research_services
     assert task["state"]["usage"]["read"]["calls"] > current["state"]["usage"]["read"]["calls"]
 
 
-def test_legacy_report_changes_only_reading_table():
+def test_legacy_report_removes_only_the_generated_coverage_table():
     row = "| 旧论文 | 2024 | unavailable | 0/0 |"
     text = (
         "## 文献比较\n\n| 文献 | 年份 | 阅读层级 | 已分析块/全部块 |\n|---|---|---|---|\n"
@@ -370,5 +370,6 @@ def test_legacy_report_changes_only_reading_table():
         "readings": {"p": {"level": "unavailable", "warnings": ["摘要筛选不相关"]}},
     }
     report = display_report(state)
-    assert "已筛除（主题不符） | —" in report and report.endswith(row)
+    assert "阅读层级" not in report and report.count(row) == 1 and report.endswith(row)
+    assert "正文" in report and state["readings"]["p"]["level"] == "unavailable"
     assert state["report"] == text
