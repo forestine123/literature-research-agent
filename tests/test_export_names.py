@@ -1,7 +1,10 @@
 """从浏览器实际使用的响应头解析下载名。"""
 
 from email.message import Message
+from io import BytesIO
+from zipfile import ZipFile
 
+import pymupdf
 from fastapi.testclient import TestClient
 
 from litresearch.workbench.api import create_app
@@ -47,3 +50,34 @@ def test_file_names_are_portable_and_keep_suffixes():
         assert len(name.encode("utf-8")) <= 255
         assert not set(name).intersection('<>:"/\\|?*\r\n\x00')
         assert name.endswith(("-参考文献.zip", ".pdf")) and "研究" in name
+
+
+def test_source_download_matches_library_order_and_individual_pdfs(tmp_path):
+    store = Store(tmp_path)
+    tid = store.create(Request(topic="文献编号验证"))
+    ids = [ch * 16 for ch in "abc"]
+    folder = tmp_path / "tasks" / tid / "papers"
+    folder.mkdir(parents=True, exist_ok=True)
+    for number in (1, 3):
+        with pymupdf.open() as pdf:
+            pdf.new_page().insert_text((72, 72), f"paper {number}")
+            pdf.save(folder / f"{ids[number - 1]}.pdf")
+    state = {
+        "report": "# 文献编号验证\n\n## 结论\n\n比较两篇研究。",
+        "papers": [{"id": pid, "title": "文献"} for pid in ids],
+        "readings": {pid: {"level": "excluded" if pid == ids[1] else "fulltext"} for pid in ids},
+    }
+    store.checkpoint(tid, state, "write")
+    store.status(tid, "completed")
+    with TestClient(create_app(tmp_path)) as client:
+        path = f"/api/tasks/{tid}"
+        response = client.get(path + "/export/sources").raise_for_status()
+        assert filename(response.headers) == "文献编号验证-参考文献.zip"
+        with ZipFile(BytesIO(response.content)) as archive:
+            assert archive.namelist() == ["01 - 文献.pdf", "03 - 文献.pdf"]
+            for number in (1, 3):
+                original = client.get(
+                    f"{path}/papers/{ids[number - 1]}/pdf?download=true"
+                ).raise_for_status()
+                assert filename(original.headers) == "文献.pdf"
+                assert archive.read(f"{number:02d} - 文献.pdf") == original.content

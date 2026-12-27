@@ -23,7 +23,8 @@ from .chat.web_search import is_official
 from .conversation import reply, resolve_scope
 from .discussions import discussion_router, stream_response
 from .engine import Engine
-from .exporting import download_headers, pdf_filename, report_html, source_archive
+from .exporting import download_headers, pdf_filename, report_fragment, report_html, source_archive
+from .manuscript import publication_state
 from .model import ModelClient, ModelError, endpoint, list_models
 from .pdf_export import report_pdf
 from .projects import TaskCreation, projects_router
@@ -418,7 +419,9 @@ def create_app(root=None):
                 attached.append({"id": uid, "name": meta["name"], "size": pdf.stat().st_size})
             except (OSError, ValueError, KeyError, TypeError):
                 continue
-        return {**current, "upload_files": attached}
+        state = publication_state(current["state"], current["topic"])
+        body, _ = report_fragment(state["report"], state) if state.get("report") else ("", [])
+        return {**current, "state": state, "report_html": body, "upload_files": attached}
 
     def finish_control(task_id: str, target: str):
         # 未完成的网络请求可能被丢弃，只沿用最近一次完整检查点。
@@ -531,8 +534,8 @@ def create_app(root=None):
         if format == "sources":
             state = current["state"]
             sources = [
-                source_path(current, p["id"])
-                for p in state.get("papers", [])
+                (number, *source_path(current, p["id"]))
+                for number, p in enumerate(state.get("papers", []), 1)
                 if state.get("readings", {}).get(p["id"], {}).get("level") == "fulltext"
             ]
             if not sources:
@@ -542,6 +545,7 @@ def create_app(root=None):
                 media_type="application/zip",
                 headers=download_headers(current["topic"], "zip"),
             )
+        current["state"] = publication_state(current["state"], current["topic"])
         if format == "md":
             return Response(
                 current["state"]["report"],
@@ -562,7 +566,7 @@ def create_app(root=None):
             )
         if format == "html":
             return Response(
-                report_html(current["topic"], current["state"]["report"]),
+                report_html(current["topic"], current["state"]["report"], current["state"]),
                 media_type="text/html; charset=utf-8",
                 headers=download_headers(current["topic"], "html"),
             )

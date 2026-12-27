@@ -45,7 +45,6 @@ import {
   Target,
   Quote,
 } from "lucide-vue-next";
-import { marked } from "marked";
 import DOMPurify from "dompurify";
 
 type Data = Record<string, any>;
@@ -385,30 +384,18 @@ function pdfUrl(paperId: string, page?: number) {
   return page ? path + "#page=" + page : path;
 }
 const rendered = computed(() => {
-  const body = DOMPurify.sanitize(
-    marked.parse(
-      (state.value.report || "")
-        .replaceAll("摘要/示例段落", "摘要")
-        // 工作台已有独立的证据索引，离线文档仍随附引文原文。
-        .split(/(?=^##[ \t])/m)
-        .filter((section: string) => !/^## 证据索引\s*(?:\n|$)/.test(section))
-        .join("")
-        .replace(/^# [^\n]+\n+/, "")
-        .replace(
-          /\[(E-[a-zA-Z0-9-]+)\]/g,
-          (_match: string, id: string) =>
-            `<a href="#${id}" data-evidence="${id}" title="${id}">[证据 ${state.value.evidence?.findIndex((e: Data) => e.id === id) + 1 || id}]</a>`,
-        ),
-    ) as string,
-    { RETURN_DOM: true, FORBID_TAGS: ["img", "iframe", "video", "audio", "source", "style"] },
-  );
-  // 仅在工作台视图中连接本机 PDF，导出的文件不依赖本地服务地址。
+  // 与 HTML 下载复用同一份排版，只增加本地阅读交互。
+  const body = DOMPurify.sanitize(current.value?.report_html || "", {
+    RETURN_DOM: true,
+    FORBID_TAGS: ["img", "iframe", "video", "audio", "source", "style"],
+  });
   if (!(body instanceof HTMLElement)) return "";
+  // 文档标题已在上方的工作台标题栏显示。
+  if (body.firstElementChild?.tagName === "H1") body.firstElementChild.remove();
   const table = Array.from(body.querySelectorAll("table")).find(
     (t) => t.tHead?.rows[0]?.cells[1]?.textContent?.trim() === "方法",
   );
   if (table?.tBodies[0]) {
-    table.classList.add("study-comparison");
     // 跳过没有证据的论文后，表格行号和文献库下标可能不同。
     const normalize = (s: string) => s.trim().replace(/\s+/g, " ");
     for (const row of Array.from(table.tBodies[0].rows)) {

@@ -68,7 +68,7 @@ flowchart LR
 2. [engine.py](../src/litresearch/workbench/engine.py) 从 SQLite 恢复请求、检查点及最新一条用量事件，装配模型和工具。`Engine.run` 调用 `build_graph().ainvoke(self.state, ..., context=self)`。同一进程缓存编译图，两个调研任务各自拥有运行上下文和状态。
 3. [agent/graph.py](../src/litresearch/workbench/agent/graph.py) 中 `NODES` 明确关联节点名与函数，`stage_node` 对每个函数统一加上停止检查、完成跳过、阶段事件和检查点。业务函数更新本步工作副本，包装函数将结果作为图状态更新返回。当前图串行执行，副本只复制外层容器。若将来并行写同一字段，需要单独设计合并规则。
 4. [store.py](../src/litresearch/workbench/store.py) 用同一事务保存任务快照和检查点事件。前端通过 `GET /api/tasks/{id}/events` 订阅 SSE，通过 `GET /api/tasks/{id}` 读取数据。[ExecutionTrace.vue](../frontend/src/ExecutionTrace.vue) 按 `call_id` 合并同一次工具调用的起止记录。
-5. 写作完成后，`Engine.run` 检查阶段列表和报告，保存两份文件，再标记 `completed`。`GET /api/tasks/{id}/export/{format}` 支持 `md`、`json`、`html`、`pdf`。本地 `report.json` 保存图状态，接口导出的 JSON 还包括任务 ID、请求、状态等外层信息。
+5. 写作完成后，`Engine.run` 检查阶段列表和报告，保存两份文件，再标记 `completed`。`GET /api/tasks/{id}/export/{format}` 支持 `md`、`json`、`html`、`pdf`。本地 `report.json` 保存结构化状态与对外显示的正文，接口导出的 JSON 还包括任务 ID、请求和状态。`sources` 输出按文献库原编号排列的全文 ZIP。
 
 ## 3. 读懂 LangGraph 拓扑
 
@@ -146,6 +146,7 @@ flowchart TD
 - 初稿记作第 0 轮，最多两次修订，共最多三次章节审查。通过后按节保存。
 - 最终仍有部分段落未通过时，剔除明确标出的段落并记录警告。全部被驳回时检查补检索条件。无法补检索就保存已有章节并失败退出。
 - `render_report` 只编排研究内容、引文和参考文献。阅读进度、来源请求结果与模型核验记录独立保存在任务状态中，可从「文献库」和「执行过程」回查。对旧版任务，`display_report` 在读取时去掉系统附加的运行说明，保留原始存档和研究局限。
+- [manuscript.py](../src/litresearch/workbench/manuscript.py) 把同一版存档转换为统一稿件。网页、Markdown、HTML、PDF 和 JSON 的 `state.report` 保留相同段落、五列表格、引用顺序与参考文献。完整引文存于 `state.evidence`，网页点击「证据 N」定位第 N 项。独立 HTML 和 PDF 中的引文在可匹配时跳转到对应参考文献。下载不再生成摘要或附录。
 - `write_frontmatter` 根据已写正文和对应证据生成摘要、引言和结论，只提交实际引用的证据进行复核。审查意见用于下一轮修改，最多尝试两轮。两次都未获支持时，[report.py](../src/litresearch/workbench/agent/report.py) 用已有分析生成替代内容。模型请求本身报错仍按失败处理。
 
 ## 5. 节点需要哪些工具
