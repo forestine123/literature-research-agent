@@ -133,6 +133,7 @@ class Settings(Record):
 
 class Plan(Record):
     queries: list[str] = Field(min_length=1, max_length=3)
+    reserve_queries: list[str] = Field(default_factory=list, max_length=2)
     subtopics: list[str] = Field(min_length=1, max_length=5)
     dimensions: list[str] = Field(
         default_factory=lambda: ["研究问题", "方法", "数据集", "实验结果", "局限"]
@@ -206,7 +207,7 @@ class FrontMatter(Record):
 
 
 class Analysis(Record):
-    claims: list[Claim] = Field(max_length=30)
+    claims: list[Claim] = Field(min_length=1, max_length=30)
     gaps: list[str] = Field(default_factory=list, max_length=10)
     followup_queries: list[str] = Field(default_factory=list, max_length=2)
 

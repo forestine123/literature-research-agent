@@ -15,7 +15,13 @@ from .arxiv import arxiv_id
 from .schemas import Block, Reading
 from .sources import normal_doi
 
-MAX_BYTES = 30 * 1024 * 1024
+MAX_UPLOAD_BYTES = 30 * 1024 * 1024
+MAX_DOWNLOAD_BYTES = 100 * 1024 * 1024
+DOWNLOAD_CHUNK_BYTES = 128 * 1024
+
+
+class FulltextPause(ValueError):
+    """指定附件或严格全文模式下等待用户处理，保留可恢复进度。"""
 
 
 async def public_url(url):
@@ -36,6 +42,36 @@ async def public_url(url):
             raise ValueError("全文地址必须指向公共网络")
 
 
+async def stream_pdf(response: httpx.Response, destination):
+    """在线原文分块落盘。只有完整下载才替换目标，取消和异常都清理临时文件。"""
+    limit_error = f"在线 PDF 超过 {MAX_DOWNLOAD_BYTES // (1024 * 1024)} MB"
+    length = response.headers.get("content-length", "")
+    if length.isdecimal() and int(length) > MAX_DOWNLOAD_BYTES:
+        raise ValueError(limit_error)
+    if response.status_code == 206:
+        raise ValueError("来源仅返回了部分 PDF")
+    tmp = destination.with_suffix(".part")
+    size = 0
+    try:
+        with tmp.open("wb") as output:
+            async for chunk in response.aiter_bytes(chunk_size=DOWNLOAD_CHUNK_BYTES):
+                if not size and not chunk.startswith(b"%PDF-"):
+                    raise ValueError("下载内容不是 PDF，可能为访问限制页面")
+                size += len(chunk)
+                if size > MAX_DOWNLOAD_BYTES:
+                    raise ValueError(limit_error)
+                output.write(chunk)
+        if not size or (
+            length.isdecimal()
+            and not response.headers.get("content-encoding")
+            and size != int(length)
+        ):
+            raise ValueError("PDF 下载不完整")
+        tmp.replace(destination)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 async def download(url, destination):
     # 每次重定向重新校验，不接受文献返回的本地/内网地址。
     async with httpx.AsyncClient(timeout=45, follow_redirects=False) as client:
@@ -48,16 +84,7 @@ async def download(url, destination):
                     url = urljoin(url, response.headers["location"])
                     continue
                 response.raise_for_status()
-                data = bytearray()
-                async for chunk in response.aiter_bytes():
-                    data.extend(chunk)
-                    if len(data) > MAX_BYTES:
-                        raise ValueError("PDF 超过 30 MB 限制")
-                if not data.startswith(b"%PDF-"):
-                    raise ValueError("下载内容不是 PDF，可能为访问限制页面")
-                tmp = destination.with_suffix(".part")
-                tmp.write_bytes(data)
-                tmp.replace(destination)
+                await stream_pdf(response, destination)
                 return
     raise ValueError("全文地址重定向次数过多")
 
@@ -196,7 +223,8 @@ async def read_paper(paper, folder, uploads, required=False):
     else:
         reason = "、".join(dict.fromkeys(reasons)) or "来源未提供可下载全文"
         if required or paper.local_file:
-            raise ValueError(f"全文处理暂停：《{paper.title}》{reason}，请修复后恢复或更换 PDF")
+            action = "请核对上传文件后继续" if paper.local_file else "可点击「继续」重新获取原文"
+            raise FulltextPause(f"全文处理暂停：《{paper.title}》{reason}。{action}。")
         result = Reading(
             paper_id=paper.id,
             level="unavailable",

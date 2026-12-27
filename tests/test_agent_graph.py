@@ -10,9 +10,9 @@ import pytest
 from fastapi.testclient import TestClient
 from langgraph.graph import END, START
 
-from litresearch.workbench.agent.graph import NODES, after_analyse, after_write, build_graph
+from litresearch.workbench.agent.graph import NODES, build_graph, validate_stage
 from litresearch.workbench.agent.nodes.read import batches, select_blocks
-from litresearch.workbench.agent.state import begin_supplement, can_supplement, restore_state
+from litresearch.workbench.agent.state import can_supplement, restore_state
 from litresearch.workbench.api import create_app
 from litresearch.workbench.engine import Engine
 from litresearch.workbench.schemas import STAGES, Block, Request, Settings
@@ -27,18 +27,15 @@ def test_compiled_topology_matches_workbench_stages():
         (START, "search", False),
         ("search", "read", False),
         ("read", "analyse", False),
-        ("analyse", "outline", True),
-        ("analyse", "search", True),
+        ("analyse", "outline", False),
         ("outline", "write", False),
-        ("write", END, True),
-        ("write", "search", True),
+        ("write", END, False),
     }
 
 
-def test_routes_are_pure_and_legacy_pending_supplement_is_resumable():
+def test_legacy_pending_supplement_is_resumable():
     state = restore_state({"done": ["search", "read", "analyse"], "next_queries": ["old"]})
-    assert after_analyse(state) == "outline"
-    assert after_write(state) == END
+    assert state["next_queries"] == []
     old = {
         "done": list(STAGES),
         "supplement": True,
@@ -51,7 +48,7 @@ def test_routes_are_pure_and_legacy_pending_supplement_is_resumable():
     }
     state = restore_state(old)
     before = deepcopy(state)
-    assert after_analyse(state) == after_write(state) == "search"
+    assert state["next_queries"] == ["new"]
     assert state == before == restore_state(state)
     assert state["done"] == [] and state["audited_papers"] == ["a"]
     assert state["previous_drafts"] == [old["sections"]]
@@ -72,6 +69,24 @@ def test_shared_supplement_budget(options, expected):
     state = restore_state({"round": 1, "papers": [{"id": "p"}]})
     request = Request.model_validate({"topic": "补检索条件", "mode": "live", **options})
     assert can_supplement(state, request) is expected
+
+
+@pytest.mark.parametrize("stage", STAGES)
+def test_missing_outputs_block_next_stage(stage):
+    state = restore_state({"papers": [{"id": "paper"}], "outline": {"sections": []}})
+    with pytest.raises(ValueError):
+        validate_stage(stage, state)
+
+
+def test_out_of_order_checkpoint_cannot_launch_next_stage(tmp_path, research_services):
+    store = Store(tmp_path)
+    tid = store.create(Request(topic="跳过阅读"))
+    store.checkpoint(tid, {"done": ["search", "analyse"]}, "analyse")
+    assert store.claim(tid)
+    asyncio.run(Engine(store, tid).run())
+    task = store.get(tid)
+    assert task["status"] == "failed" and "顺序异常" in task["error"]
+    assert not any(e["kind"] == "stage" for e in store.events(tid))
 
 
 def test_long_paper_uses_hit_order_and_skips_reference_tail():
@@ -159,7 +174,7 @@ def test_supplement_query_survives_failed_search(tmp_path):
     store = Store(tmp_path)
     tid = store.create(Request(topic="补检索失败", mode="live"))
     state = restore_state({"round": 1, "plan": {"queries": ["original"]}})
-    begin_supplement(state, ["gap"])
+    state["next_queries"] = ["gap"]
     store.checkpoint(tid, state, "search")
     assert store.claim(tid)
     asyncio.run(Engine(store, tid, search=Search()).run())

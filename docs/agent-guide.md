@@ -41,11 +41,11 @@ flowchart LR
 | 时间 | 打开什么 | 讲解重点 |
 |---|---|---|
 | 第 1 分钟 | 讲解页 → 证据回查 | 从首段引用定位到具体论文、原文块和页码。 |
-| 第 2 分钟 | 图与状态 → `build_graph`、`GraphState` | 介绍五个节点、两条回边，指出状态与服务对象分别放在哪里。 |
+| 第 2 分钟 | 图与状态 → `build_graph`、`GraphState` | 介绍五个节点和每步的完成条件，指出状态与服务对象分别放在哪里。 |
 | 第 3 至 4 分钟 | 规划与检索 → 阅读与提取 → 工具与模型 | 区分学术检索和指定 PDF，展示检索、解析、索引与片段查询。 |
 | 第 5 分钟 | 阅读与提取 → `verified_findings` | 展示从原文到 `Evidence` 的校验。举一个模型返回错误块号的反例。 |
 | 第 6 分钟 | 多文献分析 → 组织大纲 | 解释先逐篇复核、再跨论文综合的原因，说明章节允许引用哪些证据。 |
-| 第 7 分钟 | 写作与审查 → `reviewed_section` | 沿着初稿、审查、修订、剔除或回到检索的路径读代码。 |
+| 第 7 分钟 | 写作与审查 → `reviewed_section` | 依次查看初稿、审查意见和修订结果，再演示如何剔除无依据的结论。 |
 | 第 8 分钟 | 图与状态 → `stage_node`、`Engine.run` | 展示如何跳过已完成的工作，说明自动化回归和实际调研的验证范围。 |
 
 ## 2. 从一个请求进入图
@@ -77,10 +77,8 @@ flowchart TD
     A([START]) --> S["search · 规划与检索"]
     S --> R["read · 阅读与提取"]
     R --> N["analyse · 多文献分析"]
-    N -->|"继续"| O["outline · 组织大纲"]
-    N -.->|"提出查询且有检索名额"| S
+    N --> O["outline · 组织大纲"]
     O --> W["write · 写作与审查"]
-    W -.->|"全节未获支持且有检索名额"| S
     W -->|"正文与报告完成"| Z([END])
 ```
 
@@ -91,26 +89,26 @@ flowchart TD
 | `StateGraph(GraphState, context_schema=AgentContext)` | [state.py](../src/litresearch/workbench/agent/state.py) 定义可保存的任务数据，[context.py](../src/litresearch/workbench/agent/context.py) 定义运行时可用的请求、模型、工具、停止检查和保存方法。服务对象与凭据不随图状态流转。 |
 | `add_node` | 注册包裹后的业务函数。每个业务函数接收 `state, ctx`，可独立定位和测试。 |
 | `add_edge` | 固定先后关系，例如 `read` 需要 `search` 提供候选论文。 |
-| `add_conditional_edges` | `after_analyse` 和 `after_write` 只读 `next_queries`。有待执行查询时都返回 `search`，否则各自返回 `outline`、`END`。 |
-| `compile / ainvoke` | 编译一次，每任务异步执行。`recursion_limit = 5 × max_rounds + 2` 是图执行步数兜底。篇数、轮次和有限重试保证流程有界，模型累计用量只做统计。 |
+| `stage_node` | 等待节点返回，由 `validate_stage` 检查产物，保存完成记录。恢复时核对已完成阶段的顺序与产物。 |
+| `compile / ainvoke` | 编译一次，每任务异步执行。`recursion_limit = len(STAGES) + 2` 是图执行步数兜底。篇数、轮次和有限重试保证流程有界，模型累计用量只做统计。 |
 
 ### 状态如何变化
 
 | 字段 | 由谁写入 | 谁读取、何时复用 |
 |---|---|---|
-| `done`、`round`、`next_queries` | 阶段包装器、检索节点、`begin_supplement` | 恢复式运行跳过已完成阶段。成功取得可用候选集后轮数加一并清空待执行查询。 |
-| `plan`、`papers`、`diagnostics` | `search`、`read` | 计划在首轮保存，后续复用。来源状态与数量可在报告中追溯。 |
+| `done`、`round`、`next_queries` | 阶段包装器与检索节点 | `done` 只追加连续完成的阶段。检索批次和下一次查询单独保存。 |
+| `plan`、`papers`、`diagnostics` | `search`、`read` | 计划在首轮保存，后续复用。来源状态与数量可在执行过程中追溯。 |
 | `reserve_papers`、`skipped_papers` | `search`、`read` | 前者是本轮有上限的候选队列。后者记录已排除的论文、原因和去重键。两者均不提供写作证据。 |
-| `readings[paper_id]`、`vector_mode`、`evidence` | `read` | 保存原文块、分析范围、阅读层级和通过定位的证据。完成的论文可跳过。 |
+| `screenings`、`readings[paper_id]`、`vector_mode`、`evidence` | `read` | 先保存筛选结果，再下载并保存原文块、分析范围和通过定位的证据。完成的论文可跳过。 |
 | `audited_papers`、`analysis` | `analyse` | 复核会替换该论文的证据。已复核论文可跳过，跨文献综合会随材料变化重算。 |
 | `outline`、`sections`、`frontmatter`、`report` | `outline`、`write` | 章节顺序由大纲决定。恢复时跳过已保存的正文，首尾通过审查后单独保存。 |
-| `usage`、`warnings`、`previous_drafts` | 模型计量与节点逻辑 | 用量跨恢复累计，警告进入报告，写作回退前已完成的章节保留为旧草稿。 |
+| `usage`、`warnings`、`reviewed_parts` | 模型计量与节点逻辑 | 用量跨恢复累计，警告与论文分开保存。首尾审查中已通过的部分可以复用。 |
 
 ## 4. 逐个节点讲业务规则
 
 ### 01　[search.py](../src/litresearch/workbench/agent/nodes/search.py) 规划与检索
 
-**输入**为 `Request`。首次在线运行用 `Plan` 生成 1 至 3 条查询和子主题，先保存计划，再执行查询。补检索优先用 `next_queries`。
+**输入**为 `Request`。首次在线运行用 `Plan` 生成 1 至 3 条查询和子主题，先保存计划，再执行查询。候选不足时使用计划中的 `reserve_queries`，恢复时优先执行已保存的 `next_queries`。
 
 | 任务 | 论文从哪里来 | 生成模型与补检索 |
 |---|---|---|
@@ -124,7 +122,7 @@ flowchart TD
 
 ### 02　[read.py](../src/litresearch/workbench/agent/nodes/read.py) 阅读与提取
 
-1. `obtain_reading` 先根据在线题录和摘要判断相关性。主题不符记为 `excluded`，未通过 PDF 下载、标题或正文解析检查记为 `unavailable`。两类都不进入证据索引。默认从候补队列继续补位。每轮额外尝试至多 `min(2 × max_papers, 10)` 篇。启用 `fulltext_required` 或读取指定附件时，全文处理失败会暂停。
+1. `obtain_reading` 先根据在线题录和摘要判断相关性。主题不符记为 `excluded`，未通过 PDF 下载、标题或正文解析检查记为 `unavailable`。两类都不进入证据索引。默认从候补队列继续补位。每轮额外尝试至多 `min(2 × max_papers, 10)` 篇。启用 `fulltext_required` 或读取指定附件时，无法取得可用全文会保存进度并进入 `paused`，点击「继续」会重试。
 2. `extract` 为原文块建索引。每篇送入抽取模型的正文最多 14,000 字符。优先保留前两块及结果、结论和方法相关段落，再按相关性补齐并恢复原文顺序。完整 PDF 保留供回查，`analysed_blocks` 记录实际覆盖。
 3. 模型返回 `Extraction.findings`，包含 `dimension / claim / block_id / quote`。[evidence.py](../src/litresearch/workbench/agent/evidence.py) 的 `verified_findings` 在本批查找块，`original_quote` 先精确匹配，再用排版归一化和偏移映射还原原文。无法定位则排除。回答因输出上限反复中断时，`extract_batch` 只拆分当前批次。每篇完成后保存证据与阅读记录。所有论文都没有合格证据时停止。
 4. `verify_fulltexts` 在写作和归档前核对本地 PDF 的 SHA-256 以及每条证据的页码、块号与引文。旧版摘要证据不能直接恢复写作，需追加调研。历史报告的阅读表根据当时的筛选记录显示原因，原件保持不变。
@@ -133,7 +131,7 @@ flowchart TD
 
 `audit_papers` 对每篇按维度去重，每维最多 4 条、每篇最多 20 条。`audit_batch` 每次复核至多 8 条记录。当回答耗尽单次输出额度并且 JSON 不完整时，只拆分当前批次继续，直至单条。模型根据原文块返回 `EvidenceAudit`。`apply_corrections` 禁止未知和重复编号，并再次在原块中定位修正引文。落选或无法验证的条目不进入本轮综合。复核后没有可用证据会停止。
 
-`synthesize` 将各子题、论文元数据与复核证据合并到一次综合分析中。`Analysis` 区分带引用的 `claims`、材料缺口 `gaps` 和补检索词 `followup_queries`。有补检索词且轮次与篇数仍有余量时才返回检索节点，否则记录局限并继续组织大纲。
+`synthesize` 将各子题、论文元数据与复核证据合并到一次综合分析中。`Analysis.claims` 至少包含一条带引用的结论。材料缺口保存在 `gaps` 中，兼容字段 `followup_queries` 不再触发检索。
 
 ### 04　[outline.py](../src/litresearch/workbench/agent/nodes/outline.py) 组织大纲
 
@@ -144,10 +142,10 @@ flowchart TD
 `corpus_context` 保存全局覆盖信息，`material` 只包含本节证据。这样模型能区分“该节未使用某篇论文”和“该篇没有任何证据”。`reviewed_section` 校验 `Section.paragraphs` 的引用，再要求 `Review` 判断事实支持。
 
 - 初稿记作第 0 轮，最多两次修订，共最多三次章节审查。通过后按节保存。
-- 最终仍有部分段落未通过时，剔除明确标出的段落并记录警告。全部被驳回时检查补检索条件。无法补检索就保存已有章节并失败退出。
+- 最终仍有部分段落未通过时，剔除明确标出的段落并记录警告。全部被驳回时，只摘录分配给本章且已复核的原文，保留题名、页码、证据编号，并将 `model_reviewed` 标为 `false`。没有可核对的材料时停止。
 - `render_report` 只编排研究内容、引文和参考文献。阅读进度、来源请求结果与模型核验记录独立保存在任务状态中，可从「文献库」和「执行过程」回查。对旧版任务，`display_report` 在读取时去掉系统附加的运行说明，保留原始存档和研究局限。
 - [manuscript.py](../src/litresearch/workbench/manuscript.py) 把同一版存档转换为统一稿件。网页、Markdown、HTML、PDF 和 JSON 的 `state.report` 保留相同段落、五列表格、引用顺序与参考文献。完整引文存于 `state.evidence`，网页点击「证据 N」定位第 N 项。独立 HTML 和 PDF 中的引文在可匹配时跳转到对应参考文献。下载不再生成摘要或附录。
-- `write_frontmatter` 根据已写正文和对应证据生成摘要、引言和结论，只提交实际引用的证据进行复核。审查意见用于下一轮修改，最多尝试两轮。两次都未获支持时，[report.py](../src/litresearch/workbench/agent/report.py) 用已有分析生成替代内容。模型请求本身报错仍按失败处理。
+- `write_frontmatter` 根据已写正文和对应证据生成摘要、引言和结论，只提交实际引用的证据进行复核。审查意见用于下一轮修改，最多尝试两轮。两轮审查中合格的部分可合并，仍有缺失时，[report.py](../src/litresearch/workbench/agent/report.py) 用已有分析和章节结构补齐。模型请求本身报错仍按失败处理。
 
 ## 5. 节点需要哪些工具
 
@@ -157,7 +155,7 @@ flowchart TD
 |---|---|---|---|
 | `search` | `tools.search` → [ScholarSearch](../src/litresearch/workbench/sources.py) | 查询、来源、年份 → 候选 `Paper` 和来源诊断 | 启用了在线来源。同源串行，不同来源并发。arXiv 结果不足时可缩短查询再尝试。 |
 | `search` | `tools.discover` → `ScholarSearch.discover` | 查询 → arXiv 编号 → 核验后的学术题录 | 选中 arXiv 且 DeepSeek 搜索可用时每轮主动查询。先用 API 核验，限流或故障时由 [arxiv.py](../src/litresearch/workbench/arxiv.py) 解析官方题录页。网页摘要不写入证据。 |
-| `read` | `tools.read` → [read_paper / parse_pdf](../src/litresearch/workbench/reading.py) | 论文、失败是否暂停 → `Reading` 和按页文本 | 通过筛选或直接上传的论文。PyMuPDF 读取文本层，单份上限 30 MB、150 页，无 OCR。 |
+| `read` | `tools.read` → [read_paper / parse_pdf](../src/litresearch/workbench/reading.py) | 论文、失败是否暂停 → `Reading` 和按页文本 | 通过筛选或直接上传的论文。PyMuPDF 读取文本层，在线原文按块下载，单篇上限 100 MiB。手动上传单篇上限 30 MiB。两者最多 150 页，不含 OCR。 |
 | `read` | `tools.index_blocks` → [VectorIndex.add](../src/litresearch/workbench/vectors.py) | 论文 ID、文本块 → Chroma 持久索引 | 有可读块时。键为论文 ID 和块 ID 的组合，重试时同键更新。 |
 | `read` | `tools.related_blocks` → [VectorIndex.query](../src/litresearch/workbench/vectors.py) | 主题、关注点、论文 ID → 排序后的命中块 | 长文选块时按论文过滤。工作台“片段搜索”另走 API，可跨本任务论文检索。 |
 
@@ -176,18 +174,17 @@ flowchart TD
 4. `respond` 与 `lookup` 二选一。前者通过 [model.py](../src/litresearch/workbench/model.py) 调用独立对话配置，默认沿用综合分析服务。后者只摘录本机材料。二者都走 `ground`，按本次提供的编号核对来源，保存页码、原文和定位快照。
 5. 在界面演示时先问“看看这篇论文”，再定位具体证据追问“这里为什么这样写”。对照 [对话回归](../tests/test_chat_agent.py) 看跨版本拒绝、错误澄清重试和证据跳转。修改建议留在对话中，原报告保持不变。
 
-## 6. 两条回边为什么能停下来
+## 6. 进入下一步前检查什么
 
-两个节点都先调用 `can_supplement`。必须开启在线检索、`round < max_rounds` 且在线论文数小于 `max_papers`。默认共 2 轮、最多 3 轮。在线篇数默认 5，在线与上传合计最多 15 篇。被筛除或全文获取失败的论文会释放名额。回边可以触发并不保证下次模型调用有足够的 token。
-
-| 场景 | 触发点与处理 | 可复现的节点轨迹 |
+| 阶段 | 完成条件 | 局部处理 |
 |---|---|---|
-| 分析缺口 | 全局 `followup_queries` 非空，且允许补检索 | `search → read → analyse → search → read → analyse → outline → write` |
-| 整节未获支持 | 修订耗尽且无合格段落，允许补检索，用 `search` 阶段模型生成至多两条新查询 | `search → read → analyse → outline → write → search → read → analyse → outline → write` |
+| 检索 | 计划和候选已保存，没有待执行的查询 | 候选不足时才追加备用查询，默认最多 2 批，最多可设为 3 批。在线与上传合计最多 15 篇。 |
+| 阅读 | 所有入选文献有可核验全文和分析记录，至少一条证据能回到原文 | 在当前阶段筛选和补位。所有在线全文均不可用时停止，用户恢复时可在阅读阶段刷新下载地址。 |
+| 分析 | 进入综合的证据均完成逐篇复核，结论引用有效 | 记录材料缺口，限制结论范围。 |
+| 大纲 | 至少一节，每章均已绑定可用证据 | 模型返回错误编号时，只重试大纲。 |
+| 写作 | 章节与大纲逐一对应，段落引用均在本章范围内，报告已生成 | 只修改不合格的章节，归档前再复查 PDF 与引文位置。 |
 
-上表是测试模型模拟一次回退的轨迹。`begin_supplement` 清空本轮 `done`，登记 `next_queries`，保留计划、论文、阅读、复核证据和累计用量。已有章节转存为 `previous_drafts`，旧分析、大纲、首尾及报告失效。图在同一检查点保存下一轮所需状态。成功搜索后消费查询词，失败则保留待执行的词供恢复。
-
-**课堂反例**　有两篇候选、篇数上限为二，即使模型还建议补检索且只有一篇可用，程序也不会再找第三篇。分析节点会记录已返回的缺口并继续。写作阶段如果全节最终都不合格，则无法发布报告。
+`done` 必须与 `STAGES` 的连续前缀一致。用户暂停、取消或外部服务失败时，图不会提前启动下一节点。已开始的工具或模型调用可能重试，已保存的筛选结果、逐篇提取、逐篇复核和章节会复用。要改变研究范围，可通过「追加调研」创建新版本。
 
 ## 7. 如何证明引用和恢复真的有效
 
@@ -215,14 +212,15 @@ sections[0].paragraphs[0].evidence_ids[0]
 # 核对编译图与工作台名称、恢复、长文选块、并行任务隔离、上传 PDF 与离线导出
 uv run --locked pytest -q tests/test_agent_graph.py
 
-# 两条补检索路径及其实际事件顺序
-uv run --locked pytest -v tests/test_workbench.py -k bounded_supplement
+# 单向流程、审查修订和大文件恢复
+uv run --locked pytest -v tests/test_workbench.py -k forward_only
+uv run --locked pytest -v tests/test_fulltext_recovery.py
 
 # 全部离线回归与代码检查
 uv run --locked pytest -q
 uv run --locked ruff check .
 ```
 
-[图回归测试](../tests/test_agent_graph.py) 使用临时目录。上传案例用生成的文本 PDF、真实解析器和模拟模型 HTTP 响应，故意先返回一个无效大纲编号，检查模型重试和用量。[补检索测试](../tests/test_workbench.py) 注入模拟模型与模拟检索源，断言节点顺序、回退次数和审查轮次。[工具跟踪测试](../tests/test_tool_trace.py) 检查失败事件不会写出异常携带的密钥。
+[图回归测试](../tests/test_agent_graph.py) 使用临时目录。上传案例用生成的文本 PDF、真实解析器和模拟模型 HTTP 响应，故意先返回一个无效大纲编号，检查模型重试和用量。[流程测试](../tests/test_workbench.py) 注入模拟模型与模拟检索源，断言每个节点只启动一次，前一节点完成记录先于下一节点开始记录。[工具跟踪测试](../tests/test_tool_trace.py) 检查失败事件不会写出异常携带的密钥。
 
 本轮验证范围见 [验收记录](v1-validation.md)。课堂演示可以说明控制流程、持久化和引用定位，真实多源召回率、模型事实准确性、语义向量效果仍需独立评测。

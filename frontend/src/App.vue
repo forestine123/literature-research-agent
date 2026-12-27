@@ -1422,7 +1422,7 @@ onUnmounted(() => {
             :connection="connection"
             @details="tab = 'process'"
           />
-          <div v-if="current.error" class="task-error" role="alert">{{ current.error }}</div>
+          <div v-if="current.error && current.status !== 'paused'" class="task-error" role="alert">{{ current.error }}</div>
           <div
             class="content-panel"
             :key="current.id + tab"

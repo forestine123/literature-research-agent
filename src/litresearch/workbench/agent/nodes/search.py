@@ -4,7 +4,7 @@ from ... import prompts
 from ...schemas import Paper, Plan
 from ...sources import in_period, select
 from ..context import AgentContext
-from ..state import GraphState
+from ..state import GraphState, can_supplement
 
 
 def record_sources(state, ctx, notes, stage):
@@ -47,6 +47,22 @@ def fill_candidates(state: GraphState, ctx: AgentContext, queries, found, stage)
     return len(added)
 
 
+async def collect_candidates(
+    state: GraphState, ctx: AgentContext, queries, stage: str
+) -> list[Paper]:
+    found, notes = await ctx.tools.search(queries, stage=stage)
+    ctx.check()
+    record_sources(state, ctx, notes, stage)
+    # 联网搜索与学术检索共同提供首批候选，用户关闭或未选 arXiv 时不发网页请求。
+    denied = any(n["source"] == "arxiv" and n["status"] in ("http_401", "http_403") for n in notes)
+    if not denied:
+        discovered, web_notes = await ctx.tools.discover(queries, stage=stage)
+        ctx.check()
+        record_sources(state, ctx, web_notes, stage)
+        found.extend(discovered)
+    return found
+
+
 async def search(state: GraphState, ctx: AgentContext) -> None:
     request = ctx.request
     if "plan" not in state:
@@ -60,22 +76,28 @@ async def search(state: GraphState, ctx: AgentContext) -> None:
         local = {p.id: p for p in ctx.tools.uploads()}
         state["papers"].extend(p.model_dump() for p in local.values())
     if request.include_online:
-        found, notes = await ctx.tools.search(queries)
-        ctx.check()
-        record_sources(state, ctx, notes, "search")
-        # 联网搜索与学术检索共同提供首批候选，用户关闭或未选 arXiv 时不发网页请求。
-        denied = any(
-            n["source"] == "arxiv" and n["status"] in ("http_401", "http_403") for n in notes
+        plan = state["plan"]
+        reserve = list(
+            dict.fromkeys(
+                q for q in plan.get("reserve_queries", []) if q and q not in plan["queries"]
+            )
         )
-        if not denied:
-            discovered, web_notes = await ctx.tools.discover(queries)
+        while True:
             ctx.check()
-            record_sources(state, ctx, web_notes, "search")
-            found.extend(discovered)
-        fill_candidates(state, ctx, queries, found, "search")
+            found = await collect_candidates(state, ctx, queries, "search")
+            fill_candidates(state, ctx, queries, found, "search")
+            state["round"] += 1
+            state["next_queries"] = []
+            if not can_supplement(state, request) or state["round"] > len(reserve):
+                break
+            queries = [reserve[state["round"] - 1]]
+            state["next_queries"] = queries
+            ctx.emit("search_batch", "search", "候选不足，使用备用检索词", {"queries": queries})
+            ctx.save("search", "已保存本批候选及下一条查询", state)
         if request.uploads and all(p["id"] in request.uploads for p in state["papers"]):
             state["warnings"].append("在线检索未获得可用文献，本次分析只使用所选 PDF。")
     if not state["papers"]:
         raise ValueError("没有可用论文。请查看来源状态、调整检索词或上传 PDF 后创建任务。")
-    state["round"] += 1
+    if not request.include_online:
+        state["round"] = 1
     state["next_queries"] = []

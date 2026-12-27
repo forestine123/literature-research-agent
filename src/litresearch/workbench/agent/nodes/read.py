@@ -9,7 +9,7 @@ from ...sources import paper_keys
 from ..context import AgentContext
 from ..evidence import verified_findings
 from ..state import GraphState
-from .search import fill_candidates
+from .search import collect_candidates, fill_candidates
 
 PAPER_CHARS = 14_000
 BATCH_CHARS = PAPER_CHARS
@@ -48,23 +48,32 @@ def batches(blocks: list[Block]) -> Iterator[list[Block]]:
         yield current
 
 
-async def obtain_reading(paper: Paper, ctx: AgentContext) -> Reading:
+async def obtain_reading(paper: Paper, ctx: AgentContext, state: GraphState) -> Reading:
     request = ctx.request
     if not paper.local_file:
-        result = await ctx.model.json(
-            "read",
-            prompts.RELEVANCE,
-            {
-                "topic": request.topic,
-                "focus": request.focus,
-                "exclude": request.exclude,
-                "paper": paper.model_dump(),
-            },
-            Relevance,
-        )
-        ctx.emit(
-            "relevance", "read", result.reason, {"paper_id": paper.id, "relevant": result.relevant}
-        )
+        cached = state["screenings"].get(paper.id)
+        if cached is not None:
+            result = Relevance.model_validate(cached)
+        else:
+            result = await ctx.model.json(
+                "read",
+                prompts.RELEVANCE,
+                {
+                    "topic": request.topic,
+                    "focus": request.focus,
+                    "exclude": request.exclude,
+                    "paper": paper.model_dump(),
+                },
+                Relevance,
+            )
+            ctx.emit(
+                "relevance",
+                "read",
+                result.reason,
+                {"paper_id": paper.id, "relevant": result.relevant},
+            )
+            state["screenings"][paper.id] = result.model_dump()
+            ctx.save("read", "相关性筛选已保存", state)
         if not result.relevant:
             return Reading(
                 paper_id=paper.id,
@@ -128,6 +137,22 @@ async def extract(
 async def read(state: GraphState, ctx: AgentContext) -> None:
     state["vector_mode"] = ctx.tools.vector_mode
     request = ctx.request
+    if (
+        not state["papers"]
+        and not state["reserve_papers"]
+        and any(p["kind"] == "unavailable" for p in state["skipped_papers"])
+        and request.include_online
+    ):
+        # 仅用户明确恢复已耗尽候选的任务时，刷新下载地址，沿用筛选决定。
+        queries = state["plan"]["queries"]
+        found = await collect_candidates(state, ctx, queries, "read")
+        if found:
+            previous = state["skipped_papers"]
+            state["skipped_papers"] = [p for p in previous if p["kind"] != "unavailable"]
+            if not fill_candidates(state, ctx, queries, found, "read"):
+                state["skipped_papers"] = previous
+            else:
+                ctx.save("read", "已刷新全文候选地址", state)
     while True:
         for item in list(state["papers"]):
             ctx.check()
@@ -137,7 +162,7 @@ async def read(state: GraphState, ctx: AgentContext) -> None:
                 continue
             if saved and any(e["paper_id"] == paper.id for e in state["evidence"]):
                 raise ValueError("旧检查点含未经全文核验的证据，请追加调研以重新获取 PDF")
-            reading = await obtain_reading(paper, ctx)
+            reading = await obtain_reading(paper, ctx, state)
             if reading.level != "fulltext" or not reading.blocks:
                 excluded = reading.level == "excluded"
                 reason = reading.warnings[-1] if reading.warnings else "未取得可读 PDF"

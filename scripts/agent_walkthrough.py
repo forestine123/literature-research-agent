@@ -24,7 +24,7 @@ from litresearch.workbench.discussions import discussion_router
 from litresearch.workbench.engine import Engine
 from litresearch.workbench.model import ModelClient
 from litresearch.workbench.projects import projects_router
-from litresearch.workbench.reading import parse_pdf
+from litresearch.workbench.reading import parse_pdf, stream_pdf
 from litresearch.workbench.schemas import STAGES
 from litresearch.workbench.sources import ScholarSearch, select
 from litresearch.workbench.store import Store
@@ -54,10 +54,8 @@ def examples() -> dict:
             graph.stage_node,
             state.GraphState,
             Engine.run,
-            graph.after_analyse,
-            graph.after_write,
-            state.can_supplement,
-            state.begin_supplement,
+            graph.validate_stage,
+            state.restore_state,
         ],
         "planning": [
             build_topic_graph,
@@ -77,8 +75,14 @@ def examples() -> dict:
             LiveAnswer,
             read_completion,
         ],
-        "search": [nodes["search"], ScholarSearch.search, select],
-        "read": [nodes["read"], parse_pdf, evidence.verified_findings, evidence.original_quote],
+        "search": [nodes["search"], state.can_supplement, ScholarSearch.search, select],
+        "read": [
+            nodes["read"],
+            stream_pdf,
+            parse_pdf,
+            evidence.verified_findings,
+            evidence.original_quote,
+        ],
         "analyse": [
             nodes["analyse"],
             evidence.balanced_evidence,

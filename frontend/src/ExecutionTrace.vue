@@ -7,6 +7,7 @@ const emit = defineEmits(["navigate"]);
 const times = useStageTimes(props);
 const expanded = ref("");
 const state = computed(() => props.task.state || {});
+const round = computed(() => (state.value.round || 0) + (state.value.next_queries?.length ? 1 : 0));
 const stages = [
   { id: "search", name: "规划与检索", tool: "检索规划 · 学术搜索 · 去重", target: "papers" },
   { id: "read", name: "阅读与提取", tool: "相关性筛选 · PDF 解析 · 证据提取", target: "evidence" },
@@ -34,9 +35,13 @@ function output(id: string) {
   const s = state.value;
   return (
     {
-      search: `${s.plan?.queries?.length || 0} 条检索词 · ${s.papers?.length || 0} 篇候选文献`,
+      search: `${round.value > 1 ? `${round.value} 批检索` : `${s.plan?.queries?.length || 0} 条检索词`} · ${s.papers?.length || 0} 篇候选文献`,
       read: `${Object.values(s.readings || {}).filter((r: any) => r.level === "fulltext").length} 篇全文 · ${s.evidence?.length || 0} 条证据`,
-      analyse: `${s.subanalyses?.length || 0} 个子主题 · ${s.analysis?.claims?.length || 0} 条综合结论`,
+      analyse: s.analysis?.claims?.length
+        ? `${s.plan?.subtopics?.length || 0} 个子主题 · ${s.analysis.claims.length} 条综合结论`
+        : s.audited_papers?.length
+          ? `已复核 ${s.audited_papers.length} 篇文献`
+          : "等待分析",
       outline: `${s.outline?.sections?.length || 0} 个章节`,
       write: `${s.sections?.length || 0} 节正文 · ${s.report ? "报告已保存" : "等待报告产出"}`,
     } as Record<string, string>
@@ -67,9 +72,11 @@ function notes(id: string) {
         "retry",
         "fallback",
         "supplement",
+        "search_batch",
         "audit_batch",
         "evidence_audit",
         "failed",
+        "paused",
         "checkpoint",
       ].includes(e.kind),
   );

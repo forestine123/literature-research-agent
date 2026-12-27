@@ -28,7 +28,7 @@ from .manuscript import publication_state
 from .model import ModelClient, ModelError, endpoint, list_models
 from .pdf_export import report_pdf
 from .projects import TaskCreation, projects_router
-from .reading import MAX_BYTES, pdf_digest
+from .reading import MAX_UPLOAD_BYTES, pdf_digest
 from .runtime_log import log
 from .schemas import (
     MIN_YEAR,
@@ -586,8 +586,8 @@ def create_app(root=None):
 
     @app.post("/api/uploads")
     async def upload(file: UploadFile):
-        data = await file.read(MAX_BYTES + 1)
-        if len(data) > MAX_BYTES or not data.startswith(b"%PDF-"):
+        data = await file.read(MAX_UPLOAD_BYTES + 1)
+        if len(data) > MAX_UPLOAD_BYTES or not data.startswith(b"%PDF-"):
             raise HTTPException(400, "请上传不超过 30 MB 的 PDF")
         upload_id = uuid4().hex
         folder = root / "uploads"

@@ -356,7 +356,7 @@ def test_cancel_keeps_checkpoint_and_resume_completes(tmp_path, research_service
 
 
 @pytest.mark.parametrize("supplement_from", ["analyse", "write"])
-def test_live_contract_pipeline_with_bounded_supplement_and_audit(
+def test_live_contract_pipeline_with_forward_only_stages_and_audit(
     tmp_path, supplement_from, pdf_server
 ):
     """仅模拟模型/来源；验证真实模式控制分支，不作真实 API 质量证据。"""
@@ -377,7 +377,11 @@ def test_live_contract_pipeline_with_bounded_supplement_and_audit(
     class Model:
         async def json(self, stage, instruction, data, schema, validator=None):
             if schema is Plan:
-                return Plan(queries=["evidence tracing"], subtopics=["证据方法"])
+                return Plan(
+                    queries=["evidence tracing"],
+                    reserve_queries=["source attribution"],
+                    subtopics=["证据方法"],
+                )
             if schema is Relevance:
                 return Relevance(relevant=True, reason="相关")
             if schema is Extraction:
@@ -420,7 +424,7 @@ def test_live_contract_pipeline_with_bounded_supplement_and_audit(
                     ]
                 )
             if schema is Review:
-                if supplement_from == "write" and len(data["evidence"]) < 2:
+                if supplement_from == "write" and "section" in data:
                     return Review(approved=False, issues=["缺少比较证据"], rejected_paragraphs=[0])
                 return Review(approved=True)
             if schema is FrontMatter:
@@ -458,9 +462,15 @@ def test_live_contract_pipeline_with_bounded_supplement_and_audit(
     assert task["status"] == "completed", task["error"]
     assert search.calls == 2
     events = store.events(task_id)
-    prefix = list(STAGES[:3]) if supplement_from == "analyse" else list(STAGES)
-    assert [e["stage"] for e in events if e["kind"] == "stage"] == prefix + list(STAGES)
-    assert [e["stage"] for e in events if e["kind"] == "supplement"] == [supplement_from]
+    assert [e["stage"] for e in events if e["kind"] == "stage"] == list(STAGES)
+    assert [e["stage"] for e in events if e["kind"] == "search_batch"] == ["search"]
+    assert not any(e["kind"] == "supplement" for e in events)
+    for current, following in zip(STAGES, STAGES[1:]):
+        finished = next(
+            e["id"] for e in events if e["stage"] == current and e["message"] == "阶段完成"
+        )
+        started = next(e["id"] for e in events if e["stage"] == following and e["kind"] == "stage")
+        assert finished < started
     assert task["state"]["round"] == 2 and task["state"]["next_queries"] == []
     assert task["state"]["done"] == list(STAGES)
     if supplement_from == "write":
@@ -469,7 +479,14 @@ def test_live_contract_pipeline_with_bounded_supplement_and_audit(
             for e in events
             if e["kind"] == "review" and "revision" in e["detail"]
         ]
-        assert revisions == [0, 1, 2, 0]
+        assert revisions == [0, 1, 2]
+        section = task["state"]["sections"][0]
+        assert not section["model_reviewed"]
+        assert all("保留原文用于核验" not in p["text"] for p in section["paragraphs"])
+        assert all(
+            e["quote"] in p["text"]
+            for p, e in zip(section["paragraphs"], task["state"]["evidence"], strict=True)
+        )
     assert len(task["state"]["evidence"]) == 2
     assert len(task["state"]["audited_papers"]) == 2
     assert "研究方法与实验条件" in task["state"]["report"]
@@ -551,6 +568,43 @@ def test_frontmatter_rejects_unsupported_editorial_claims(tmp_path):
     assert "frontmatter" not in engine.state
     assert any("未通过" in warning for warning in engine.state["warnings"])
     assert store.last_frontmatter_issues(tid) == ["原文不支持此总结"]
+
+
+def test_frontmatter_keeps_verified_parts_between_revisions(tmp_path):
+    from litresearch.workbench.schemas import FrontMatter, Review
+
+    class PartialReview:
+        attempt = 0
+
+        async def json(self, stage, instruction, data, schema, validator=None):
+            if schema is FrontMatter:
+                self.attempt += 1
+
+                def claim(part):
+                    return Claim(text=f"第{self.attempt}版{part}", evidence_ids=["E-1"])
+
+                return FrontMatter(
+                    abstract=claim("摘要"),
+                    keywords=["证据", "核验", "综述"],
+                    introduction=[claim("引言")],
+                    conclusion=[claim("结论")],
+                )
+            return Review(
+                approved=False,
+                issues=["缺乏支持"],
+                rejected_paragraphs=[2 if self.attempt == 1 else 0],
+            )
+
+    store = Store(tmp_path)
+    tid = store.create(Request(topic="保留已通过的首尾段落"))
+    store.checkpoint(tid, {"evidence": [{"id": "E-1"}], "sections": []}, "write")
+    engine = Engine(store, tid, model=PartialReview())
+    run(engine.write_frontmatter())
+    front = engine.state["frontmatter"]
+    assert front["abstract"]["text"] == "第1版摘要"
+    assert front["introduction"][0]["text"] == "第2版引言"
+    assert front["conclusion"][0]["text"] == "第2版结论"
+    assert not engine.state["frontmatter_issues"]
 
 
 def test_frontmatter_resume_limits_review_to_asserted_references(tmp_path):

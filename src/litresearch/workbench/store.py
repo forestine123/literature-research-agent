@@ -82,6 +82,20 @@ class Store:
             ).fetchone()
         return json.loads(row[0]) if row else None
 
+    def previous_screenings(self, task_id):
+        """旧任务只在事件里保存过相关性判断，恢复时沿用同一篇的最后一次决定。"""
+        with self.connect() as db:
+            rows = db.execute(
+                "SELECT message,detail FROM events WHERE task_id=? AND kind='relevance' ORDER BY id",
+                (task_id,),
+            ).fetchall()
+        results = {}
+        for message, detail in rows:
+            item = json.loads(detail)
+            if item.get("paper_id") and isinstance(item.get("relevant"), bool):
+                results[item["paper_id"]] = {"relevant": item["relevant"], "reason": message}
+        return results
+
     def last_frontmatter_issues(self, task_id):
         """恢复首尾修订时保留最近一次未通过的意见，不把章节意见混入。"""
         with self.connect() as db:
