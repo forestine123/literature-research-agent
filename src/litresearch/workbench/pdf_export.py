@@ -1,4 +1,4 @@
-"""A4 文献综述 PDF：嵌入中文字体、目录、页码和实际覆盖图。"""
+"""A4 文献综述 PDF：嵌入中文字体、目录、页码和原文引注。"""
 
 import html
 import io
@@ -7,7 +7,6 @@ import re
 from pathlib import Path
 
 from markdown_it import MarkdownIt
-from reportlab.graphics.shapes import Drawing, Rect, String
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import ParagraphStyle
@@ -25,12 +24,14 @@ from reportlab.platypus import (
     TableStyle,
 )
 
-from .agent.report import reading_label
+from .agent.report import display_report
 
 
 def publication_markdown(state):
     """仅整理阅读版；原始报告与证据数据保持完整，未知引用不静默丢弃。"""
-    papers = state.get("papers", [])
+    report = display_report(state)
+    cited = {item["paper_id"] for item in state.get("evidence", [])}
+    papers = [p for p in state.get("papers", []) if not cited or p["id"] in cited]
     numbers = {paper["id"]: i + 1 for i, paper in enumerate(papers)}
     evidence = {e["id"]: e for e in state.get("evidence", [])}
 
@@ -59,10 +60,10 @@ def publication_markdown(state):
             text,
         )
 
-    parts = re.split(r"^##\s+(.+)$", state["report"], flags=re.M)
+    parts = re.split(r"^##[ \t]+(.+)$", report, flags=re.M)
     sections = [(parts[i].strip(), parts[i + 1].strip()) for i in range(1, len(parts), 2)]
     if not sections:
-        return clean(state["report"])
+        return clean(report)
     main, conclusion, refs, appendix = [], [], [], []
     for title, content in sections:
         if title == "摘要":
@@ -99,24 +100,8 @@ def publication_markdown(state):
             main.append(
                 (title, abstract + ("\n\n关键词：" + "；".join(terms[:5]) if terms else ""))
             )
-        elif title == "调研范围与来源":
-            lines = content.splitlines()
-            main.append(
-                (
-                    "检索范围与分析方法",
-                    clean("\n".join(line for line in lines if not line.startswith("- 检索来源"))),
-                )
-            )
-            logs = [line for line in lines if line.startswith("- 检索来源")]
-            if logs:
-                appendix.append(("附录 A  检索记录", "\n".join(logs)))
         elif title == "证据索引":
             continue  # 根据结构化证据重新生成可读编号，避免内部 ID 外露。
-        elif title == "文献比较":
-            overview, separator, details = content.partition("### 研究方法与实验条件")
-            main.append((title, clean(overview)))
-            if separator and details.strip():
-                appendix.append(("附录 C  方法与实验条件明细", clean(details)))
         elif title == "参考文献":
             if papers:
                 entries = []
@@ -135,8 +120,6 @@ def publication_markdown(state):
                 refs.append((title, clean(content)))
         elif title == "结论与展望":
             conclusion.append((title, clean(content)))
-        elif title == "局限与运行说明":
-            appendix.append(("附录 B  阅读覆盖与核验说明", clean(content)))
         else:
             main.append((title, clean(content)))
     entries = []
@@ -148,7 +131,7 @@ def publication_markdown(state):
                 f"{location} · {item.get('dimension', '')}\n\n{item.get('quote', '')}"
             )
     if entries:
-        appendix.append(("附录 D  原文证据", "\n\n".join(entries)))
+        appendix.append(("附录  原文证据", "\n\n".join(entries)))
     if papers and not refs:
         refs.append(
             (
@@ -241,7 +224,7 @@ def report_pdf(task):
         canvas.saveState()
         canvas.setFont(font, 8)
         canvas.setFillColor(colors.HexColor("#64748b"))
-        canvas.drawString(54, A4[1] - 30, "文献调研报告 / 可追溯研究初稿")
+        canvas.drawString(54, A4[1] - 30, "专题文献综述")
         canvas.drawRightString(A4[0] - 54, 28, str(doc.page))
         canvas.setStrokeColor(colors.HexColor("#dce2ea"))
         canvas.line(54, A4[1] - 36, A4[0] - 54, A4[1] - 36)
@@ -289,40 +272,10 @@ def report_pdf(task):
     story = [
         p(task["topic"], title),
         p("专题文献综述 · " + task.get("created", "")[:10], small),
-        p(
-            "调研初稿，引用与综合判断仍需人工核验。",
-            small,
-        ),
         Spacer(1, 6),
     ]
-    papers = state.get("papers", [])
-    coverage = []
-    if papers:
-        coverage.append(p("附录 E  文献与证据覆盖", heading))
-        coverage[-1].anchor = "coverage"
-        chart = Drawing(470, 38 + len(papers) * 25)
-        counts = [
-            sum(e["paper_id"] == paper["id"] for e in state.get("evidence", [])) for paper in papers
-        ]
-        maximum = max(counts + [1])
-        for index, count in enumerate(counts):
-            y = chart.height - 30 - index * 25
-            chart.add(String(0, y, f"P{index + 1}", fontName=font, fontSize=10))
-            chart.add(
-                Rect(
-                    36,
-                    y - 2,
-                    350 * count / maximum,
-                    13,
-                    fillColor=colors.HexColor("#49647f"),
-                    strokeColor=None,
-                )
-            )
-            chart.add(String(395, y, str(count), fontName=font, fontSize=10))
-        coverage += [chart, p("图 1  各候选文献保留的证据条数（不是质量评分或实验性能）。", small)]
-        for i, paper in enumerate(papers):
-            label = reading_label(state.get("readings", {}).get(paper["id"], {}))
-            coverage.append(p(f"P{i + 1} · {paper['title']} · {label}", small))
+    if "合成演示：不代表真实文献或模型质量。" in state["report"]:
+        story.append(p("合成演示：不代表真实文献或模型质量。", small))
     tokens = (
         MarkdownIt("commonmark", {"html": False}).enable("table").parse(publication_markdown(state))
     )
@@ -354,7 +307,7 @@ def report_pdf(task):
                         ]
                     )
                 )
-                story += [p("表 1  候选文献及阅读覆盖", small), table, Spacer(1, 12)]
+                story += [p("表 1  文献比较", small), table, Spacer(1, 12)]
         elif token.type == "thead_open":
             in_head = True
         elif token.type == "thead_close":
@@ -424,11 +377,7 @@ def report_pdf(task):
                     )
                 else:
                     style = small if current_section.startswith("附录") else body
-                    if current_section == "结论与展望" and text.startswith("以下归纳"):
-                        style = ParagraphStyle("ConclusionNote", parent=small, keepWithNext=True)
                     story.append(p(text, style))
         index += 1
-    if coverage:
-        story += [PageBreak(), *coverage]
     document.multiBuild(story)
     return buffer.getvalue()

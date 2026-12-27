@@ -208,14 +208,8 @@
   padding: 2px 4px;
   white-space: nowrap;
 }
-.report .reading-coverage th,
-.report .reading-coverage td:not(:first-child) {
-  min-width: 0;
-  white-space: nowrap;
-}
-.report .reading-coverage td:first-child {
-  min-width: 160px;
-  width: 100%;
+.report .study-comparison td:first-child {
+  min-width: 154px;
 }
 .report .original-pdf {
   color: var(--link);

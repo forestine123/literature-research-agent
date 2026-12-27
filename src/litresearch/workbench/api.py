@@ -23,7 +23,7 @@ from .chat.web_search import is_official
 from .conversation import reply, resolve_scope
 from .discussions import discussion_router, stream_response
 from .engine import Engine
-from .exporting import pdf_filename, report_html, source_archive
+from .exporting import download_headers, pdf_filename, report_html, source_archive
 from .model import ModelClient, ModelError, endpoint, list_models
 from .pdf_export import report_pdf
 from .projects import TaskCreation, projects_router
@@ -540,31 +540,31 @@ def create_app(root=None):
             return StreamingResponse(
                 source_archive(sources),
                 media_type="application/zip",
-                headers={"Content-Disposition": 'attachment; filename="research-sources.zip"'},
+                headers=download_headers(current["topic"], "zip"),
             )
         if format == "md":
             return Response(
                 current["state"]["report"],
                 media_type="text/markdown; charset=utf-8",
-                headers={"Content-Disposition": 'attachment; filename="report.md"'},
+                headers=download_headers(current["topic"], "md"),
             )
         if format == "pdf":
             return Response(
                 report_pdf(current),
                 media_type="application/pdf",
-                headers={"Content-Disposition": 'attachment; filename="research-report.pdf"'},
+                headers=download_headers(current["topic"], "pdf"),
             )
         if format == "json":
             return Response(
                 json.dumps(current, ensure_ascii=False, indent=2),
                 media_type="application/json",
-                headers={"Content-Disposition": 'attachment; filename="report.json"'},
+                headers=download_headers(current["topic"], "json"),
             )
         if format == "html":
             return Response(
                 report_html(current["topic"], current["state"]["report"]),
                 media_type="text/html; charset=utf-8",
-                headers={"Content-Disposition": 'attachment; filename="report.html"'},
+                headers=download_headers(current["topic"], "html"),
             )
         raise HTTPException(404, "不支持的格式")
 
@@ -602,8 +602,16 @@ def create_app(root=None):
         path = root / "uploads" / f"{upload_id}.pdf"
         if not path.is_file():
             raise HTTPException(404, "附件不存在")
+        try:
+            meta = json.loads(path.with_suffix(".json").read_text(encoding="utf-8"))
+            name = meta["name"]
+        except (OSError, ValueError, TypeError, KeyError):
+            name = ""
         return FileResponse(
-            path, media_type="application/pdf", headers={"Content-Disposition": "inline"}
+            path,
+            media_type="application/pdf",
+            filename=pdf_filename({"title": name}),
+            content_disposition_type="inline",
         )
 
     frontend = Path(__file__).resolve().parents[3] / "frontend" / "dist"

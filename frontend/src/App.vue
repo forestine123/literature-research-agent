@@ -315,6 +315,7 @@ const levels: Record<string, string> = {
   unavailable: "未取得全文",
 };
 const state = computed(() => current.value?.state || {});
+const runWarnings = computed(() => [...new Set<string>(state.value.warnings || [])]);
 const chat = ref<InstanceType<typeof ChatPane> | null>(null);
 const selectedText = ref("");
 const reportTitles = computed(() =>
@@ -388,6 +389,10 @@ const rendered = computed(() => {
     marked.parse(
       (state.value.report || "")
         .replaceAll("摘要/示例段落", "摘要")
+        // 工作台已有独立的证据索引，离线文档仍随附引文原文。
+        .split(/(?=^##[ \t])/m)
+        .filter((section: string) => !/^## 证据索引\s*(?:\n|$)/.test(section))
+        .join("")
         .replace(/^# [^\n]+\n+/, "")
         .replace(
           /\[(E-[a-zA-Z0-9-]+)\]/g,
@@ -400,12 +405,17 @@ const rendered = computed(() => {
   // 仅在工作台视图中连接本机 PDF，导出的文件不依赖本地服务地址。
   if (!(body instanceof HTMLElement)) return "";
   const table = Array.from(body.querySelectorAll("table")).find(
-    (t) => t.tHead?.rows[0]?.cells[2]?.textContent?.trim() === "阅读层级",
+    (t) => t.tHead?.rows[0]?.cells[1]?.textContent?.trim() === "方法",
   );
   if (table?.tBodies[0]) {
-    table.classList.add("reading-coverage");
+    table.classList.add("study-comparison");
+    // 跳过没有证据的论文后，表格行号和文献库下标可能不同。
+    const normalize = (s: string) => s.trim().replace(/\s+/g, " ");
     for (const row of Array.from(table.tBodies[0].rows)) {
-      const paper = state.value.papers?.[row.sectionRowIndex];
+      const title = row.cells[0];
+      const name = normalize(title?.textContent || "");
+      if (!title || !name) continue;
+      const paper = state.value.papers?.find((p: Data) => normalize(p.title) === name);
       if (!paper || state.value.readings?.[paper.id]?.level !== "fulltext") continue;
       const link = document.createElement("a");
       link.href = pdfUrl(paper.id);
@@ -414,7 +424,7 @@ const rendered = computed(() => {
       link.className = "original-pdf";
       link.textContent = "查看 PDF";
       link.setAttribute("aria-label", "查看 PDF · " + paper.title);
-      row.cells[2]?.replaceChildren(link);
+      title.append(document.createElement("br"), link);
     }
   }
   return body.innerHTML;
@@ -1632,6 +1642,18 @@ onUnmounted(() => {
                   {{ totals.calls }} 次调用 · {{ totals.tokens.toLocaleString() }} tokens
                 </div>
                 <ExecutionTrace :task="current" :events="events" @navigate="navigateArtifact" />
+                <details v-if="runWarnings.length || state.diagnostics?.length" class="raw-events run-notes">
+                  <summary>检索与核验记录</summary>
+                  <ul v-if="runWarnings.length">
+                    <li v-for="warning in runWarnings" :key="warning">{{ warning }}</li>
+                  </ul>
+                  <ul v-if="state.diagnostics?.length">
+                    <li v-for="(note, index) in state.diagnostics" :key="index">
+                      {{ note.source }} · {{ note.status }} · {{ note.count ?? 0 }} 条
+                      <span v-if="note.query"> · {{ note.query }}</span>
+                    </li>
+                  </ul>
+                </details>
                 <details class="raw-events">
                   <summary>完整运行记录 · {{ events.length }} 条事件</summary>
                   <div v-if="state.plan" class="plan-box">
@@ -1697,6 +1719,8 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+.run-notes ul { margin: 4px 0 12px; padding-left: 20px; font-size: 13px; line-height: 1.7; overflow-wrap: anywhere; }
+.run-notes li + li { margin-top: 5px; }
 .skipped-papers { padding: 16px 0; font-size: 14px; }
 .skipped-papers summary { cursor: pointer; font-weight: 600; }
 .skipped-papers article { padding: 14px 0; line-height: 1.6; }

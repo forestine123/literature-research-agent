@@ -3,15 +3,34 @@
 import html
 import re
 from tempfile import TemporaryFile
+from urllib.parse import quote
 from zipfile import ZipFile
 
 from markdown_it import MarkdownIt
 
 
+def filename_stem(title: str, fallback: str) -> str:
+    """保留标题，在浏览器和 ZIP 中统一处理 Windows 禁用字符、设备名和长度。"""
+    title = " ".join(title.split())
+    title = re.sub(r"[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]", "", title)
+    title = title.translate(str.maketrans('<>:"/\\|?*', "＜＞：＂／＼｜？＊")).strip(" .")
+    title = re.sub(r"(?:\.(?:pdf|md|html?|json|zip))+$", "", title, flags=re.I).strip(" .")
+    # 为编号、后缀和多字节字符留出空间。
+    title = title[:150].encode("utf-8")[:220].decode("utf-8", "ignore").rstrip(" .")
+    if re.fullmatch(r"CON|PRN|AUX|NUL|(?:COM|LPT)[1-9¹²³]", title.partition(".")[0].rstrip(), re.I):
+        title = "_" + title
+    return title or fallback
+
+
+def download_headers(topic: str, extension: str) -> dict[str, str]:
+    stem = filename_stem(topic, "文献综述")
+    suffix = "-参考文献.zip" if extension == "zip" else f".{extension}"
+    encoded = quote(stem + suffix, safe="")
+    return {"Content-Disposition": f"attachment; filename*=UTF-8''{encoded}"}
+
+
 def pdf_filename(paper):
-    title = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", paper.get("title", ""))
-    stem = re.sub(r"\.pdf$", "", title, flags=re.I).strip(" .")[:100]
-    return f"{stem or paper['id']}.pdf"
+    return filename_stem(paper.get("title") or "", "文献原文") + ".pdf"
 
 
 def source_archive(sources):
@@ -48,7 +67,7 @@ main{{max-width:1000px;margin:32px auto;background:white;padding:48px;box-sizing
 h1{{font-size:28px}}h2{{font-size:22px;border-bottom:1px solid #dce3ee;padding-bottom:8px;margin-top:36px}}h3{{font-size:18px}}
 nav{{background:#f5f8fd;padding:18px 24px}}a{{color:#3658b5;overflow-wrap:anywhere}}p,li{{overflow-wrap:anywhere}}
 table{{border-collapse:collapse;width:100%;font-size:12px;table-layout:fixed}}th,td{{border:1px solid #ccd6e4;padding:9px;vertical-align:top;overflow-wrap:anywhere}}th{{background:#edf2fa}}
-blockquote{{border-left:3px solid #9aafd4;margin:16px 0;padding-left:16px}}pre{{white-space:pre-wrap}}.hint{{font-size:13px;color:#61718a}}
+blockquote{{border-left:3px solid #9aafd4;margin:16px 0;padding-left:16px}}pre{{white-space:pre-wrap}}
 @media(max-width:700px){{main{{margin:0;padding:20px}}table{{font-size:10px}}}}
-@media print{{@page{{size:A4;margin:18mm}}body{{background:white;font-size:11pt}}main{{margin:0;padding:0;max-width:none}}h1,h2,h3{{break-after:avoid}}tr{{break-inside:avoid}}thead{{display:table-header-group}}.hint{{display:none}}nav{{break-after:page}}}}
-</style></head><body><main><p class="hint">离线文档 · 浏览器打印可另存为 PDF · 引用与局限保留在正文中</p><nav aria-label="目录"><b>目录</b><ol>{links}</ol></nav>{body}</main></body></html>"""
+@media print{{@page{{size:A4;margin:18mm}}body{{background:white;font-size:11pt}}main{{margin:0;padding:0;max-width:none}}h1,h2,h3{{break-after:avoid}}tr{{break-inside:avoid}}thead{{display:table-header-group}}nav{{break-after:page}}}}
+</style></head><body><main><nav aria-label="目录"><b>目录</b><ol>{links}</ol></nav>{body}</main></body></html>"""
