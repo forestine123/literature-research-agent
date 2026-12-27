@@ -18,6 +18,7 @@ from .agent.nodes.write import write_frontmatter
 from .agent.report import render_report, safe
 from .agent.state import GraphState, restore_state
 from .agent.tools import ResearchTools
+from .manuscript import publication_state
 from .model import ModelClient, ModelError
 from .schemas import STAGES, Request
 from .store import Store
@@ -100,9 +101,10 @@ class Engine:
             await asyncio.to_thread(self.tools.verify_fulltexts, self.state)
             self.check()
             # 将最终 done、用量和报告一起归档。写文件失败时恢复，无需重跑已完成的模型调用。
-            (self.folder / "report.md").write_text(self.state["report"], encoding="utf-8")
+            archive = publication_state(self.state, self.request.topic)
+            (self.folder / "report.md").write_text(archive["report"], encoding="utf-8")
             (self.folder / "report.json").write_text(
-                json.dumps(self.state, ensure_ascii=False, indent=2), encoding="utf-8"
+                json.dumps(archive, ensure_ascii=False, indent=2), encoding="utf-8"
             )
             self.store.status(self.task_id, "completed")
             self.emit("completed", "write", "报告已生成；语义支持仍需人工核验")
