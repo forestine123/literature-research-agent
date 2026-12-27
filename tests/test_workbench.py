@@ -206,16 +206,16 @@ def test_pdf_pages_and_vector_persistence(tmp_path):
     run(exercise())
 
 
-def test_demo_engine_and_resume_does_not_duplicate_evidence(tmp_path):
+def test_engine_and_resume_does_not_duplicate_evidence(tmp_path, research_services):
     store = Store(tmp_path)
-    tid = store.create(Request(topic="文献调研测试", mode="demo", max_papers=3))
+    tid = store.create(Request(topic="文献调研测试", max_papers=3))
     store.claim(tid)
     run(Engine(store, tid).run())
     task = store.get(tid)
     assert task["status"] == "completed", task["error"]
     assert task["state"]["done"] == list(STAGES)
     assert len(task["state"]["evidence"]) == 3
-    assert "合成演示" in task["state"]["report"]
+    assert task["state"]["usage"]["write"]["calls"] > 0
     state = task["state"]
     state["done"] = ["search", "read"]
     state["sections"] = []
@@ -314,10 +314,10 @@ def test_download_rejects_private_network_and_accepts_only_official_proxy_mappin
     run(public_url("https://arxiv.org/pdf/1706.03762"))
 
 
-def test_cancel_keeps_checkpoint_and_resume_completes(tmp_path):
+def test_cancel_keeps_checkpoint_and_resume_completes(tmp_path, research_services):
     async def exercise():
         store = Store(tmp_path)
-        tid = store.create(Request(topic="取消与恢复", mode="demo"))
+        tid = store.create(Request(topic="取消与恢复"))
         store.claim(tid)
         signal = asyncio.Event()
         signal.set()
@@ -429,6 +429,19 @@ def test_live_contract_pipeline_with_bounded_supplement_and_audit(tmp_path, supp
     task = store.get(task_id)
     assert task["status"] == "completed", task["error"]
     assert search.calls == 2
+    events = store.events(task_id)
+    prefix = list(STAGES[:3]) if supplement_from == "analyse" else list(STAGES)
+    assert [e["stage"] for e in events if e["kind"] == "stage"] == prefix + list(STAGES)
+    assert [e["stage"] for e in events if e["kind"] == "supplement"] == [supplement_from]
+    assert task["state"]["round"] == 2 and task["state"]["next_queries"] == []
+    assert task["state"]["done"] == list(STAGES)
+    if supplement_from == "write":
+        revisions = [
+            e["detail"]["revision"]
+            for e in events
+            if e["kind"] == "review" and "revision" in e["detail"]
+        ]
+        assert revisions == [0, 1, 2, 0]
     assert len(task["state"]["evidence"]) == 2
     assert len(task["state"]["audited_papers"]) == 2
     assert "研究方法与实验条件" in task["state"]["report"]

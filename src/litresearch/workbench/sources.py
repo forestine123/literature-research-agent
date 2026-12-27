@@ -7,7 +7,7 @@ import xml.etree.ElementTree as ET
 
 import httpx
 
-from .schemas import Paper
+from .schemas import Paper, validate_period
 
 
 def identity(text):
@@ -39,10 +39,19 @@ def relevance_score(paper, request, queries):
     return round(0.65 * coverage(core) + 0.35 * max((coverage(v) for v in variants), default=0), 4)
 
 
+def in_period(paper, request):
+    return paper.year is not None and request.year_from <= paper.year <= request.year_to
+
+
+def publication_year(value):
+    text = str(value or "")
+    return int(text) if re.fullmatch(r"[0-9]{4}", text) else None
+
+
 def select(papers, request, queries):
     selected, dois, titles = [], set(), set()
     for paper in papers:
-        if paper.year is not None and not request.year_from <= paper.year <= request.year_to:
+        if not in_period(paper, request):
             continue
         text = (paper.title + " " + paper.abstract).lower()
         if any(word.strip() and word.lower() in text for word in request.exclude):
@@ -80,21 +89,34 @@ class ScholarSearch:
         self.transport = transport
 
     async def search(self, queries, request):
+        validate_period(request.year_from, request.year_to)
         papers, diagnostics = [], []
 
         # 同一来源串行，来源之间并行，避免向 arXiv 突发请求。
         async def source_run(source):
             found, notes = [], []
+
+            async def collect(query, status):
+                raw = await self.one(source, query, request.max_papers * 2, request)
+                result = [p for p in raw if in_period(p, request)]
+                found.extend(result)
+                notes.append(
+                    {
+                        "source": source,
+                        "query": query,
+                        "status": status,
+                        "count": len(result),
+                        "excluded_by_year": len(raw) - len(result),
+                    }
+                )
+                return len(result)
+
             for index, query in enumerate(queries):
                 if index and source == "arxiv":
                     await asyncio.sleep(3)
                 try:
-                    result = await self.one(source, query, request.max_papers * 2, request)
-                    found.extend(result)
-                    notes.append(
-                        {"source": source, "query": query, "status": "ok", "count": len(result)}
-                    )
-                    if len(result) < request.max_papers and source == "arxiv":
+                    count = await collect(query, "ok")
+                    if count < request.max_papers and source == "arxiv":
                         words = [
                             w
                             for w in re.findall(r"[a-zA-Z0-9-]+", query)
@@ -103,16 +125,7 @@ class ScholarSearch:
                         broad = " ".join(words[:3])
                         if broad and broad != query:
                             await asyncio.sleep(3)
-                            result = await self.one(source, broad, request.max_papers * 2, request)
-                            found.extend(result)
-                            notes.append(
-                                {
-                                    "source": source,
-                                    "query": broad,
-                                    "status": "broadened",
-                                    "count": len(result),
-                                }
-                            )
+                            await collect(broad, "broadened")
                 except (httpx.HTTPError, ValueError, ET.ParseError, KeyError, TypeError) as exc:
                     status = (
                         f"http_{exc.response.status_code}"
@@ -150,7 +163,7 @@ class ScholarSearch:
             ]
             expression = " AND ".join(f'all:"{word}"' for word in words[:10])
             params = {
-                "search_query": expression,
+                "search_query": f"({expression}) AND submittedDate:[{request.year_from}01010000 TO {request.year_to}12312359]",
                 "start": 0,
                 "max_results": limit,
                 "sortBy": "relevance",
@@ -196,7 +209,7 @@ class ScholarSearch:
                         authors=[
                             e.findtext("a:name", "", ns) for e in entry.findall("a:author", ns)
                         ],
-                        year=int(entry.findtext("a:published", "1900", ns)[:4]),
+                        year=publication_year(entry.findtext("a:published", "", ns)[:4]),
                         url=link,
                         pdf_url=link.replace("/abs/", "/pdf/"),
                         abstract=entry.findtext("a:summary", "", ns),
@@ -219,7 +232,7 @@ class ScholarSearch:
                             a.get("author", {}).get("display_name", "")
                             for a in item.get("authorships", [])
                         ],
-                        year=item.get("publication_year"),
+                        year=publication_year(item.get("publication_year")),
                         doi=item.get("doi") or "",
                         url=item["id"],
                         pdf_url=location.get("pdf_url") or "",
@@ -233,7 +246,7 @@ class ScholarSearch:
                         title=item["title"],
                         source=source,
                         authors=[a.get("name", "") for a in item.get("authors", [])],
-                        year=item.get("year"),
+                        year=publication_year(item.get("year")),
                         doi=(item.get("externalIds") or {}).get("DOI", ""),
                         url=item.get("url") or "",
                         pdf_url=(item.get("openAccessPdf") or {}).get("url") or "",

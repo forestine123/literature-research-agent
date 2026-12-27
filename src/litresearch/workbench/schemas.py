@@ -1,11 +1,40 @@
 """工作台领域契约。模型返回必须经过同样的校验。"""
 
-from typing import Literal
+from datetime import date
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 STAGES = ("search", "read", "analyse", "outline", "write")
 Source = Literal["arxiv", "openalex", "semantic_scholar"]
+
+
+PAPER_LIMIT = 15
+PaperCount = Annotated[int, Field(strict=True, ge=1, le=PAPER_LIMIT)]
+
+
+def validate_paper_limit(online: int, uploads: int) -> None:
+    if online + uploads > PAPER_LIMIT:
+        raise ValueError(f"所选 PDF 和在线检索篇数合计最多 {PAPER_LIMIT} 篇")
+
+
+MIN_YEAR = 1900
+
+
+def current_year() -> int:
+    return date.today().year
+
+
+def default_start_year() -> int:
+    return current_year() - 9
+
+
+def validate_period(start, end) -> None:
+    last = current_year()
+    if not all(type(year) is int and MIN_YEAR <= year <= last for year in (start, end)):
+        raise ValueError(f"检索年份必须是 {MIN_YEAR} 至 {last} 之间的整数")
+    if start > end:
+        raise ValueError("起始年份不得晚于结束年份")
 
 
 class Record(BaseModel):
@@ -16,24 +45,37 @@ class Request(Record):
     session_id: str = Field(default="", pattern=r"^(?:[a-f0-9]{32})?$")
     topic: str = Field(min_length=2, max_length=500)
     focus: str = Field(default="", max_length=2000)
-    mode: Literal["demo", "live"] = "demo"
+    mode: Literal["live"] = "live"
     sources: list[Source] = Field(
-        default_factory=lambda: ["arxiv", "openalex", "semantic_scholar"], min_length=1
+        default_factory=lambda: ["arxiv", "openalex", "semantic_scholar"], max_length=3
     )
-    year_from: int = Field(default=2017, ge=1900, le=2100)
-    year_to: int = Field(default=2026, ge=1900, le=2100)
-    max_papers: int = Field(default=5, ge=1, le=10)
+    # 旧版本会随附件提交默认来源，恢复旧任务时保持仅使用已上传资料。
+    include_online: bool | None = None
+    year_from: int = Field(default_factory=default_start_year, strict=True)
+    year_to: int = Field(default_factory=current_year, strict=True)
+    max_papers: PaperCount = 5
     exclude: list[str] = Field(default_factory=list, max_length=20)
     max_rounds: int = Field(default=2, ge=1, le=3)
     max_calls: int = Field(default=80, ge=5, le=200)
     token_budget: int = Field(default=300000, ge=1000, le=1000000)
     fulltext_required: bool = False
-    uploads: list[str] = Field(default_factory=list, max_length=10)
+    uploads: list[str] = Field(default_factory=list, max_length=PAPER_LIMIT)
 
     @model_validator(mode="after")
-    def years(self):
-        if self.year_from > self.year_to:
-            raise ValueError("起始年份不得晚于结束年份")
+    def validate_research(self):
+        if self.include_online is None:
+            self.include_online = not self.uploads
+        self.uploads = list(dict.fromkeys(self.uploads))
+        if self.include_online:
+            if not self.sources:
+                raise ValueError("请选择至少一个在线来源")
+            validate_paper_limit(self.max_papers, len(self.uploads))
+        elif not self.uploads:
+            raise ValueError("请至少选择一个调研来源")
+        else:
+            self.sources = []
+            self.exclude = []
+        validate_period(self.year_from, self.year_to)
         return self
 
 
@@ -57,15 +99,21 @@ class Settings(Record):
     semantic_scholar_key: str = ""
     embedding_provider: str = ""
     embedding_model: str = ""
+    web_search_enabled: bool = True
+    web_search_provider: str = ""
 
     @model_validator(mode="after")
     def references(self):
         for stage in STAGES:
             if self.agents.get(stage) not in self.providers:
                 raise ValueError(f"{stage} 的 Provider 不存在")
+        if "chat" in self.agents and self.agents["chat"] not in self.providers:
+            raise ValueError("对话服务不存在")
         for stage, provider in self.fallbacks.items():
-            if stage not in STAGES or provider not in self.providers:
+            if stage not in (*STAGES, "chat") or provider not in self.providers:
                 raise ValueError("回退配置无效")
+        if self.web_search_provider and self.web_search_provider not in self.providers:
+            raise ValueError("联网搜索服务不存在")
         if self.embedding_provider and self.embedding_provider not in self.providers:
             raise ValueError("Embedding Provider 不存在")
         return self
@@ -102,7 +150,7 @@ class Block(Record):
 
 class Reading(Record):
     paper_id: str
-    level: Literal["synthetic", "abstract", "fulltext", "unavailable"]
+    level: Literal["abstract", "fulltext", "unavailable"]
     blocks: list[Block]
     pages: int = 0
     warnings: list[str] = Field(default_factory=list)
@@ -198,11 +246,25 @@ class ConversationName(Record):
     title: str = Field(min_length=1, max_length=160)
 
 
+class ChatScope(Record):
+    kind: Literal["section", "paper", "evidence", "block", "report", "process", "library", "index"]
+    automatic: bool = False
+    id: str = Field(min_length=1, max_length=300)
+
+
 class ChatInput(Record):
+    scope: ChatScope | None = None
+    lookup_only: bool = False
     content: str = Field(min_length=1, max_length=4000)
     task_id: str = Field(pattern=r"^[a-f0-9]{32}$")
 
 
 class ChatAnswer(Record):
     answer: str = Field(min_length=1, max_length=12000)
-    evidence_ids: list[str] = Field(default_factory=list, max_length=20)
+    uses_paper_facts: bool = Field(
+        description="回答是否包含具体论文事实、数字、实验方法或原文主张；纯问候、一般建议为false"
+    )
+    evidence_ids: list[str] = Field(
+        max_length=20,
+        description="使用论文事实时列出本次 evidence 或 passages 中的 id，纯聊天可为空",
+    )

@@ -1,421 +1,543 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from "vue";
+import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import {
   ArrowLeft,
-  Check,
-  KeyRound,
   Plus,
-  ShieldCheck,
-  Cpu,
+  Check,
   Database,
   Workflow,
-  ArrowUpRight,
+  Server,
+  Trash2,
+  RefreshCw,
   LoaderCircle,
+  Search,
+  Plug,
+  X,
 } from "lucide-vue-next";
-type Data = Record<string, any>;
+
+type Provider = {
+  name: string;
+  backend: string;
+  base_url: string;
+  api_key: string;
+  model: string;
+  json_mode: boolean;
+  max_output_tokens: number;
+  timeout: number;
+  thinking: string;
+};
+type Settings = {
+  providers: Record<string, Provider>;
+  agents: Record<string, string>;
+  fallbacks: Record<string, string>;
+  openalex_key: string;
+  semantic_scholar_key: string;
+  web_search_enabled: boolean;
+  web_search_provider: string;
+  embedding_provider: string;
+  embedding_model: string;
+};
 const emit = defineEmits(["close"]);
-const config = ref<Data | null>(null),
+const config = ref<Settings>(),
+  saved = ref(""),
   selected = ref(""),
   section = ref("model");
-const pending = ref(false),
+const pending = ref(""),
   error = ref(""),
-  message = ref(""),
-  dirty = ref(false);
-const tested = ref<Record<string, string>>({});
+  message = ref("");
+const choices = ref<string[]>([]),
+  query = ref(""),
+  showList = ref(false);
 const provider = computed(() => config.value?.providers[selected.value]);
+const dirty = computed(() => !!config.value && JSON.stringify(config.value) !== saved.value);
+const filtered = computed(() =>
+  choices.value.filter((id) => id.toLowerCase().includes(query.value.trim().toLowerCase())),
+);
 const stages = [
+  { id: "chat", name: "右侧对话" },
   { id: "search", name: "文献检索" },
   { id: "read", name: "渐进阅读" },
   { id: "analyse", name: "综合分析" },
   { id: "outline", name: "章节大纲" },
   { id: "write", name: "证据写作" },
 ];
-async function request(path: string, options: RequestInit = {}) {
-  const response = await fetch("/api/settings" + path, {
-    ...options,
-    headers: { "Content-Type": "application/json" },
-  });
-  const result = await response.json();
-  if (!response.ok)
-    throw new Error(
-      typeof result.detail === "string"
-        ? result.detail
-        : "配置格式不正确，请检查地址、模型名及数值范围。",
-    );
-  return result;
-}
-function changed() {
-  dirty.value = true;
+const usedBy = computed(() =>
+  stages.filter((s) => (config.value?.agents[s.id] || config.value?.agents.analyse) === selected.value),
+);
+const selectable = computed(() => Object.entries(config.value?.providers || {}));
+const selectedSearch = computed({
+  get: () =>
+    config.value?.web_search_enabled === false ? "disabled" : config.value?.web_search_provider || "",
+  set: (value: string) => {
+    if (!config.value) return;
+    config.value.web_search_enabled = value !== "disabled";
+    config.value.web_search_provider = value === "disabled" ? "" : value;
+  },
+});
+const searchServices = computed(() =>
+  selectable.value.filter(([, p]) =>
+    /^https:\/\/api\.deepseek\.com(?:\/anthropic)?(?:\/v1)?\/?$/.test(p.base_url),
+  ),
+);
+const presets = [
+  { name: "DeepSeek", backend: "openai_compat", base_url: "https://api.deepseek.com" },
+  { name: "OpenAI", backend: "openai", base_url: "https://api.openai.com/v1" },
+  { name: "Anthropic", backend: "anthropic", base_url: "https://api.anthropic.com/v1" },
+  { name: "自定义", backend: "openai_compat", base_url: "" },
+];
+const adding = ref(false);
+function resetFeedback() {
+  error.value = "";
   message.value = "";
-  tested.value = {};
 }
-function signature() {
-  return JSON.stringify(config.value);
+function clearList() {
+  choices.value = [];
+  query.value = "";
+  showList.value = false;
 }
-function add() {
+watch(
+  [
+    selected,
+    () => provider.value?.base_url,
+    () => provider.value?.backend,
+    () => provider.value?.api_key,
+  ],
+  clearList,
+);
+watch([section, selected, () => JSON.stringify(config.value)], resetFeedback, { flush: "sync" });
+async function request(path: string, method = "GET", body?: Provider | Settings) {
+  const response = await fetch("/api/settings" + path, {
+    method,
+    headers: { "Content-Type": "application/json" },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const data = await response.json();
+  if (!response.ok) throw new Error(typeof data.detail === "string" ? data.detail : "服务配置无效");
+  return data;
+}
+async function run(action: string, fn: () => Promise<void>) {
+  if (pending.value) return;
+  resetFeedback();
+  pending.value = action;
+  try {
+    await fn();
+  } catch (e) {
+    error.value = e instanceof TypeError ? "工作台连接失败，请检查本地服务" : (e as Error).message;
+  } finally {
+    pending.value = "";
+  }
+}
+function select(id: string) {
+  adding.value = false;
+  section.value = "model";
+  selected.value = id;
+}
+function add(preset: (typeof presets)[number]) {
   if (!config.value) return;
-  const id = "provider-" + Date.now();
+  // 首次安装的空服务已被五个阶段引用，直接复用可保留原有分配。
+  const first = config.value.providers.default;
+  const unused =
+    selectable.value.length === 1 && first && !first.api_key && !first.model && !dirty.value;
+  const id = unused ? "default" : "provider-" + Date.now();
   config.value.providers[id] = {
-    name: "新模型服务",
-    backend: "openai_compat",
-    base_url: "",
+    ...preset,
     api_key: "",
     model: "",
     json_mode: true,
     max_output_tokens: 8192,
-    timeout: 120,
+    timeout: 90,
     thinking: "auto",
   };
-  selected.value = id;
-  changed();
+  select(id);
+}
+function remove() {
+  const c = config.value,
+    id = selected.value;
+  if (!c || selectable.value.length < 2) return;
+  const replacement = selectable.value.find(([key]) => key !== id)![0];
+  if (
+    (usedBy.value.length ||
+      Object.values(c.fallbacks).includes(id) ||
+      c.embedding_provider === id ||
+      c.web_search_provider === id) &&
+    JSON.parse(saved.value).providers[id]
+  ) {
+    error.value = "此服务仍在使用，请检查模型分配、联网搜索和向量服务。";
+    return;
+  }
+  if (!window.confirm("移除服务「" + c.providers[id].name + "」？保存后生效。")) return;
+  for (const [stage, key] of Object.entries(c.agents)) if (key === id) c.agents[stage] = replacement;
+  for (const [stage, key] of Object.entries(c.fallbacks)) if (key === id) delete c.fallbacks[stage];
+  if (c.embedding_provider === id) c.embedding_provider = "";
+  if (c.web_search_provider === id) c.web_search_provider = "";
+  delete c.providers[id];
+  select(replacement);
+}
+function assign(stage: string, id: string) {
+  const c = config.value!;
+  if (id) c.agents[stage] = id;
+  else delete c.agents[stage];
+  if (!id || c.fallbacks[stage] === id) delete c.fallbacks[stage];
 }
 function assignAll() {
-  for (const stage of stages) config.value!.agents[stage.id] = selected.value;
-  changed();
+  for (const s of stages) assign(s.id, selected.value);
 }
-async function save(test = false) {
-  if (!config.value || pending.value) return;
-  pending.value = true;
-  error.value = "";
-  message.value = "";
+function updateFallback(stage: string, id: string) {
+  if (id) config.value!.fallbacks[stage] = id;
+  else delete config.value!.fallbacks[stage];
+}
+function check(p: Provider, needModel: boolean) {
+  let url: URL;
   try {
-    for (const p of Object.values(config.value.providers) as Data[]) {
-      const url = new URL(p.base_url);
-      if (!["http:", "https:"].includes(url.protocol))
-        throw new Error("服务地址必须使用 http 或 https。");
-      if (!p.model.trim()) throw new Error("请填写每个服务的模型名称。");
-    }
-    config.value = await request("", {
-      method: "PUT",
-      body: JSON.stringify(config.value),
-    });
-    dirty.value = false;
-    message.value =
-      "配置已保存到本机。可以返回聊天，让我继续进行真实测试与调优。";
-    if (test) {
-      const result = await request(
-        "/test/" + encodeURIComponent(selected.value),
-        { method: "POST" },
-      );
-      if (!result.ok) throw new Error("模型响应未通过结构化检查。");
-      tested.value[selected.value] = signature();
-      message.value =
-        "连接成功，结构化输出检查通过。配置已保存，可以返回聊天继续测试。";
-    }
-  } catch (e) {
-    error.value = (e as Error).message;
-  } finally {
-    pending.value = false;
+    url = new URL(p.base_url);
+  } catch {
+    throw new Error("请填写完整的 API 地址");
   }
+  if (
+    !["https:", "http:"].includes(url.protocol) ||
+    url.search ||
+    url.hash ||
+    url.username ||
+    url.password
+  )
+    throw new Error("请使用不含凭据和查询参数的 HTTP 或 HTTPS 地址");
+  if (/\/(chat\/completions|messages|models)\/?$/.test(url.pathname))
+    throw new Error("请填写 API 根地址，去掉末尾的具体接口路径");
+  if (!p.name.trim()) throw new Error("请填写服务名称");
+  if (needModel && !p.model.trim()) throw new Error("请为「" + p.name + "」选择或填写模型 ID");
 }
-function close() {
-  if (pending.value) return;
-  if (dirty.value && !window.confirm("尚有未保存的配置，确定离开吗？")) return;
-  emit("close");
+function probe(action: "models" | "test") {
+  run(action, async () => {
+    const p = provider.value!;
+    check(p, action === "test");
+    if (action === "models") clearList();
+    const start = performance.now();
+    const result = await request("/" + action + "/" + encodeURIComponent(selected.value), "POST", p);
+    if (action === "models") {
+      choices.value = result.models;
+      showList.value = true;
+    } else {
+      if (!result.ok) throw new Error("模型未通过结构化响应检查");
+      message.value =
+        p.model + " · 连接正常 · " + ((performance.now() - start) / 1000).toFixed(1) + " 秒";
+    }
+  });
 }
+function useModel(id: string) {
+  provider.value!.model = id;
+  showList.value = false;
+  query.value = "";
+}
+function loadConfig(value: Settings) {
+  config.value = value;
+  saved.value = JSON.stringify(value);
+}
+function save() {
+  run("save", async () => {
+    const c = config.value!;
+    for (const [id, p] of Object.entries(c.providers)) {
+      try {
+        check(p, true);
+      } catch (e) {
+        select(id);
+        throw e;
+      }
+    }
+    loadConfig(await request("", "PUT", c));
+    message.value = "设置已保存";
+  });
+}
+function preventLeaving() {
+  return !!pending.value || (dirty.value && !window.confirm("有未保存的更改，放弃并离开？"));
+}
+defineExpose({ preventLeaving });
 function unload(e: BeforeUnloadEvent) {
   if (dirty.value) {
     e.preventDefault();
     e.returnValue = "";
   }
 }
-onMounted(async () => {
+onMounted(() => {
   window.addEventListener("beforeunload", unload);
-  try {
-    config.value = await request("");
-    selected.value = Object.keys(config.value!.providers)[0];
-  } catch (e) {
-    error.value = (e as Error).message;
-  }
+  run("load", async () => {
+    const value = await request("");
+    loadConfig(value);
+    select(value.agents.chat || value.agents.analyse);
+  });
 });
 onUnmounted(() => window.removeEventListener("beforeunload", unload));
 </script>
-
 <template>
-  <div class="connection-page">
-    <header class="connection-top">
-      <button class="secondary" @click="close" :disabled="pending">
-        <ArrowLeft :size="16" /> 返回工作台</button
-      ><span><ShieldCheck :size="16" /> 本机配置 · 密钥不回显</span>
+  <main class="preferences">
+    <header class="prefs-header">
+      <button class="plain" @click="!preventLeaving() && emit('close')" :disabled="!!pending">
+        <ArrowLeft :size="17" />返回工作台
+      </button>
+      <span v-if="dirty">未保存</span>
+      <button class="primary" :disabled="!!pending || !dirty" @click="save">
+        <LoaderCircle v-if="pending === 'save'" class="spin" :size="16" /><Check
+          v-else
+          :size="16"
+        />保存设置
+      </button>
     </header>
-    <section class="connection-hero">
-      <div>
-        <div class="eyebrow">WORKSPACE / CONNECTIONS</div>
-        <h1>连接你的研究能力<span>。</span></h1>
-        <p>配置模型与文献来源，让 Agent 从这里开始工作。</p>
-      </div>
-      <div class="connection-symbol"><KeyRound :size="32" /></div>
-    </section>
-    <div class="connection-steps">
-      <span class="active"><b>01</b> 填写模型服务</span
-      ><span><b>02</b> 保存与连接检查</span
-      ><span><b>03</b> 真实调研与调优</span>
-    </div>
-    <div v-if="error" class="alert error" role="alert">{{ error }}</div>
-    <p v-if="!config && !error" role="status">正在读取本机配置…</p>
-    <div v-if="config" class="connection-layout">
-      <nav class="connection-nav" aria-label="连接设置分类">
+    <p v-if="!config" role="status">{{ error || "读取设置中…" }}</p>
+    <div class="prefs-body" v-else>
+      <nav aria-label="设置分类">
+        <h1>设置</h1>
         <button
-          :class="{ active: section === 'model' }"
-          @click="section = 'model'"
+          v-for="item in [
+            { id: 'model', name: '模型服务', icon: Server },
+            { id: 'agents', name: '模型分配', icon: Workflow },
+            { id: 'sources', name: '文献与向量', icon: Database },
+          ]"
+          :key="item.id"
+          :aria-current="section === item.id ? 'page' : undefined"
+          @click="
+            section = item.id;
+            adding = false;
+          "
+          :disabled="!!pending"
         >
-          <Cpu :size="18" /><span
-            >模型服务<small>API 与生成模型</small></span
-          ></button
-        ><button
-          :class="{ active: section === 'sources' }"
-          @click="section = 'sources'"
-        >
-          <Database :size="18" /><span
-            >文献与向量<small>检索源与 Embedding</small></span
-          ></button
-        ><button
-          :class="{ active: section === 'agents' }"
-          @click="section = 'agents'"
-        >
-          <Workflow :size="18" /><span
-            >Agent 分配<small>阶段模型与回退</small></span
-          >
+          <component :is="item.icon" :size="17" />{{ item.name }}
         </button>
-        <div class="connection-note">
-          <ShieldCheck :size="20" /><b>你的密钥，留在本机</b>
-          <p>
-            本地数据库保存凭据，网页仅接收掩码。调用时，密钥发送给你配置的服务。不要在聊天中粘贴。
-          </p>
-        </div>
       </nav>
-      <form
-        class="connection-card"
-        @submit.prevent="save(false)"
-        @input="changed"
-        @change="changed"
-      >
-        <fieldset :disabled="pending">
-          <template v-if="section === 'model'">
-            <div class="connection-card-title">
-              <div>
-                <h2>模型服务</h2>
-                <p>支持 DeepSeek 及 OpenAI / Anthropic 兼容接口。</p>
-              </div>
-              <button type="button" class="secondary" @click="add">
-                <Plus :size="16" /> 添加
+      <section class="prefs-main">
+        <div v-if="error" class="feedback error" role="alert">{{ error }}</div>
+        <div v-if="message" class="feedback success" role="status">
+          <Check :size="15" />{{ message }}
+        </div>
+        <fieldset :disabled="!!pending">
+          <template v-if="section === 'model' && provider">
+            <div class="prefs-line">
+              <h2>模型服务</h2>
+              <button class="secondary" @click="adding = !adding" :aria-expanded="adding">
+                <Plus :size="16" />添加服务
               </button>
             </div>
-            <div class="provider-tabs">
+            <div v-if="adding" class="preset-list">
+              <button v-for="p in presets" :key="p.name" @click="add(p)">{{ p.name }}</button>
+            </div>
+            <div class="services" v-if="selectable.length > 1">
               <button
-                type="button"
-                v-for="(p, id) in config.providers"
+                v-for="[id, p] in selectable"
                 :key="id"
-                :class="{ active: selected === String(id) }"
-                @click="selected = String(id)"
+                @click="select(id)"
+                :aria-pressed="selected === id"
               >
-                {{ p.name }}
+                {{ p.name || "未命名" }}
               </button>
             </div>
-            <div v-if="provider" class="connection-fields">
-              <div class="connection-status">
-                <span
-                  ><i></i
-                  >{{
-                    tested[selected] === signature()
-                      ? "本次连接检查已通过"
-                      : provider.api_key
-                        ? "已填写凭据 · 本次尚未验证"
-                        : "等待填写 API Key"
-                  }}</span
-                ><small>保存不会自动启动调研</small>
+            <div class="settings-grid connection-form" :key="selected">
+              <label
+                >服务名称<input v-model="provider.name" maxlength="80" placeholder="服务名称"
+              /></label>
+              <label
+                >接口协议<select v-model="provider.backend">
+                  <option value="openai_compat">OpenAI 兼容</option>
+                  <option value="openai">OpenAI</option>
+                  <option value="anthropic">Anthropic</option>
+                  <option value="anthropic_compat">Anthropic 兼容</option>
+                </select></label
+              >
+              <label class="full"
+                >API 地址<input
+                  v-model.trim="provider.base_url"
+                  type="url"
+                  autocomplete="off"
+                  spellcheck="false"
+                  placeholder="https://api.example.com/v1"
+              /></label>
+              <label class="full"
+                >API Key <span class="key-state" v-if="provider.api_key === '********'">已保存</span>
+                <input
+                  type="password"
+                  autocomplete="new-password"
+                  spellcheck="false"
+                  v-model.trim="provider.api_key"
+                  @focus="($event.target as HTMLInputElement).select()"
+                  placeholder="输入密钥"
+                />
+              </label>
+              <div class="full">
+                <label for="model-id">模型 ID</label>
+                <div class="model-row">
+                  <input
+                    id="model-id"
+                    autocomplete="off"
+                    v-model.trim="provider.model"
+                    placeholder="手动填写或从列表选择"
+                    spellcheck="false"
+                  />
+                  <button class="secondary" @click="probe('models')">
+                    <RefreshCw :class="{ spin: pending === 'models' }" :size="15" />{{
+                      pending === "models" ? "获取中" : "获取模型"
+                    }}
+                  </button>
+                </div>
+                <button class="text-button" v-if="choices.length && !showList" @click="showList = true">
+                  查看 {{ choices.length }} 个模型
+                </button>
+                <section v-if="showList" class="model-picker" aria-label="可选模型">
+                  <div>
+                    <Search :size="15" /><input
+                      aria-label="筛选模型"
+                      v-model="query"
+                      placeholder="筛选模型"
+                      @keydown.enter.prevent="filtered.length === 1 && useModel(filtered[0])"
+                    />
+                    <span>{{ filtered.length }} / {{ choices.length }}</span
+                    ><button class="icon-button" aria-label="收起模型列表" @click="showList = false">
+                      <X :size="16" />
+                    </button>
+                  </div>
+                  <div class="model-list">
+                    <button
+                      v-for="id in filtered"
+                      :key="id"
+                      @click="useModel(id)"
+                      :aria-pressed="provider.model === id"
+                    >
+                      {{ id }}<Check v-if="provider.model === id" :size="16" />
+                    </button>
+                    <p v-if="!filtered.length">没有匹配的模型</p>
+                  </div>
+                </section>
               </div>
+            </div>
+            <div class="prefs-line check-model">
+              <button
+                class="secondary"
+                @click="probe('test')"
+                :disabled="!provider.model"
+                title="发起结构化模型请求，可能产生费用"
+              >
+                <LoaderCircle v-if="pending === 'test'" class="spin" :size="15" /><Plug
+                  v-else
+                  :size="16"
+                />{{ pending === "test" ? "测试中…" : "测试连接" }}
+              </button>
+              <button v-if="selectable.length > 1" class="plain remove" @click="remove">
+                <Trash2 :size="15" />移除服务
+              </button>
+            </div>
+            <details class="prefs-advanced">
+              <summary>生成参数</summary>
               <div class="settings-grid">
                 <label
-                  >服务名称<input
-                    v-model="provider.name"
-                    required
-                    maxlength="80"
-                    placeholder="例如：DeepSeek" /></label
-                ><label
-                  >接口协议<select v-model="provider.backend">
-                    <option value="openai_compat">
-                      OpenAI 兼容（DeepSeek 等）
-                    </option>
-                    <option value="openai">OpenAI</option>
-                    <option value="anthropic">Anthropic</option>
-                    <option value="anthropic_compat">Anthropic 兼容</option>
-                  </select></label
-                ><label class="full"
-                  >API Base URL<input
-                    v-model="provider.base_url"
-                    type="url"
-                    required
-                    placeholder="https://api.deepseek.com"
-                  /><small
-                    >填写服务根地址，不包含 /chat/completions。</small
-                  ></label
-                ><label class="full"
-                  >API Key<input
-                    v-model="provider.api_key"
-                    type="password"
-                    autocomplete="new-password"
-                    spellcheck="false"
-                    placeholder="在这里粘贴密钥，仅保存到本机"
-                  /><small
-                    >星号表示已保存，保留即可；清空后保存会移除密钥。修改服务地址时需重新输入。</small
-                  ></label
-                ><label class="full"
-                  >模型名称<input
-                    v-model="provider.model"
-                    required
-                    placeholder="填写服务商提供的模型 ID"
-                  /><small
-                    >模型名称需要与你的 API 账户可用模型一致。</small
-                  ></label
-                >
-              </div>
-              <details class="connection-advanced">
-                <summary>高级参数</summary>
-                <div class="settings-grid">
+                  >最大输出 tokens<input
+                    type="number"
+                    min="256"
+                    max="16384"
+                    v-model.number="provider.max_output_tokens"
+                /></label>
+                <label
+                  >超时秒数<input type="number" min="5" max="180" v-model.number="provider.timeout"
+                /></label>
+                <template v-if="!provider.backend.startsWith('anthropic')">
                   <label
-                    >最大输出 tokens<input
-                      type="number"
-                      v-model.number="provider.max_output_tokens"
-                      min="256"
-                      max="16384"
-                      required /></label
-                  ><label
-                    >请求超时（秒）<input
-                      type="number"
-                      v-model.number="provider.timeout"
-                      min="5"
-                      max="180"
-                      required /></label
-                  ><label
                     >思考模式<select v-model="provider.thinking">
                       <option value="auto">服务默认</option>
                       <option value="disabled">关闭</option>
-                      <option value="enabled">开启（需服务支持）</option>
+                      <option value="enabled">开启</option>
                     </select></label
-                  ><label class="check-label"
-                    ><input type="checkbox" v-model="provider.json_mode" /> JSON
-                    输出模式</label
                   >
-                </div>
-              </details>
-              <button class="text-button" type="button" @click="assignAll">
-                将此服务用于全部五个 Agent <ArrowUpRight :size="15" />
+                  <label class="check-label"
+                    ><input type="checkbox" v-model="provider.json_mode" />JSON 输出模式</label
+                  >
+                </template>
+              </div>
+            </details>
+            <div class="prefs-line usage-row">
+              <button class="text-button" @click="section = 'agents'">
+                {{ usedBy.length ? "已分配给 " + usedBy.length + " 个环节" : "尚未分配" }}
+              </button>
+              <button class="plain" v-if="usedBy.length < stages.length" @click="assignAll">
+                用于全部环节
               </button>
             </div>
           </template>
-          <template v-if="section === 'sources'"
-            ><div class="connection-card-title">
-              <div>
-                <h2>文献来源与向量检索</h2>
-                <p>先连接生成模型；以下服务可以随后补充。</p>
-              </div>
+          <template v-if="section === 'agents'">
+            <h2>模型分配</h2>
+            <div class="routing labels">
+              <span>使用位置</span><span>主服务</span><span>备用服务</span>
             </div>
-            <div class="source-service">
-              <b>arXiv</b><span class="small-tag">无需 API Key</span>
-              <p>可直接检索公开论文；可用性受网络及来源限流影响。</p>
+            <div class="routing" v-for="stage in stages" :key="stage.id">
+              <b>{{ stage.name }}</b>
+              <select
+                :aria-label="stage.name + '主服务'"
+                :value="config.agents[stage.id] || ''"
+                @change="assign(stage.id, ($event.target as HTMLSelectElement).value)"
+              >
+                <option v-if="stage.id === 'chat'" value="">跟随综合分析</option>
+                <option v-for="[id, p] in selectable" :key="id" :value="id">
+                  {{ p.name }} · {{ p.model }}
+                </option>
+              </select>
+              <select
+                :aria-label="stage.name + '备用服务'"
+                :disabled="!config.agents[stage.id]"
+                :value="config.fallbacks[stage.id] || ''"
+                @change="updateFallback(stage.id, ($event.target as HTMLSelectElement).value)"
+              >
+                <option value="">{{ config.agents[stage.id] ? "不使用" : "跟随综合分析" }}</option>
+                <option
+                  v-for="[id, p] in selectable"
+                  :key="id"
+                  :disabled="config.agents[stage.id] === id"
+                  :value="id"
+                >
+                  {{ p.name }} · {{ p.model }}
+                </option>
+              </select>
             </div>
+          </template>
+          <template v-else-if="section === 'sources'">
+            <h2>文献与向量</h2>
             <div class="settings-grid">
+              <label class="full">
+                选题联网搜索
+                <select v-model="selectedSearch" aria-label="选题联网搜索">
+                  <option value="">自动使用可用的 DeepSeek 服务</option>
+                  <option value="disabled">不使用网页搜索</option>
+                  <option v-for="[id, p] in searchServices" :key="id" :value="id">
+                    {{ p.name }} · DeepSeek Search
+                  </option>
+                </select>
+              </label>
+              <button v-if="!searchServices.length" class="text-button full" @click="add(presets[0])">
+                <Plus :size="15" />添加 DeepSeek 服务
+              </button>
               <label class="full"
                 >OpenAlex API Key<input
                   type="password"
-                  v-model="config.openalex_key"
                   autocomplete="new-password"
-                  placeholder="选填：扩展文献覆盖" /></label
-              ><label class="full"
+                  v-model.trim="config.openalex_key"
+                  placeholder="选填"
+              /></label>
+              <label class="full"
                 >Semantic Scholar API Key<input
                   type="password"
-                  v-model="config.semantic_scholar_key"
                   autocomplete="new-password"
-                  placeholder="选填：扩展文献覆盖" /></label
-              ><label
-                >向量服务<select v-model="config.embedding_provider">
-                  <option value="">本地词项向量 · 免 API</option>
-                  <option v-for="(p, id) in config.providers" :value="id">
-                    {{ p.name }}
-                  </option>
-                </select></label
-              ><label
-                >Embedding 模型<input
-                  v-model="config.embedding_model"
-                  placeholder="语义向量模式下填写"
+                  v-model.trim="config.semantic_scholar_key"
+                  placeholder="选填"
               /></label>
-            </div>
-            <p class="connection-help">
-              本地词项向量可直接运行。语义向量需要独立支持 Embedding
-              的服务，不能直接使用 DeepSeek 生成模型替代。
-            </p></template
-          >
-          <template v-if="section === 'agents'"
-            ><div class="connection-card-title">
-              <div>
-                <h2>五个阶段，有序协作</h2>
-                <p>可共用一个模型，也可以为不同阶段分配服务。</p>
-              </div>
-            </div>
-            <div
-              class="assignment"
-              v-for="(stage, i) in stages"
-              :key="stage.id"
-            >
-              <div>
-                <span>0{{ i + 1 }}</span
-                ><b>{{ stage.name }}</b>
-              </div>
               <label
-                >主模型<select v-model="config.agents[stage.id]">
-                  <option v-for="(p, id) in config.providers" :value="id">
-                    {{ p.name }}
-                  </option>
-                </select></label
-              ><label
-                >回退模型<select
-                  :value="config.fallbacks[stage.id] || ''"
-                  @change="
-                    ($event.target as HTMLSelectElement).value
-                      ? (config.fallbacks[stage.id] = (
-                          $event.target as HTMLSelectElement
-                        ).value)
-                      : delete config.fallbacks[stage.id]
-                  "
-                >
-                  <option value="">不回退</option>
-                  <option v-for="(p, id) in config.providers" :value="id">
-                    {{ p.name }}
-                  </option>
+                >向量服务<select v-model="config.embedding_provider">
+                  <option value="">本地词项向量</option>
+                  <option v-for="[id, p] in selectable" :key="id" :value="id">{{ p.name }}</option>
                 </select></label
               >
-            </div></template
-          >
+              <label
+                >Embedding 模型<input
+                  v-model.trim="config.embedding_model"
+                  :disabled="!config.embedding_provider"
+                  placeholder="模型 ID"
+              /></label>
+            </div>
+          </template>
         </fieldset>
-        <p v-if="message" class="connection-success" role="status">
-          <Check :size="18" />{{ message }}
-        </p>
-        <footer class="connection-footer">
-          <span
-            >{{ dirty ? "有未保存的更改" : "配置保存在当前电脑"
-            }}<small v-if="section === 'model'"
-              >连接检查会发起一次小规模模型请求。</small
-            ></span
-          >
-          <div>
-            <button
-              v-if="section === 'model'"
-              class="secondary"
-              type="button"
-              @click="save(true)"
-              :disabled="pending"
-            >
-              保存并测试连接</button
-            ><button class="primary" type="submit" :disabled="pending">
-              <LoaderCircle v-if="pending" class="spin" :size="16" /><Check
-                v-else
-                :size="16"
-              />{{ pending ? "处理中…" : "保存配置" }}
-            </button>
-          </div>
-        </footer>
-      </form>
+      </section>
     </div>
-  </div>
+  </main>
 </template>

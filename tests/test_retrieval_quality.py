@@ -9,9 +9,9 @@ from litresearch.workbench.sources import ScholarSearch, select
 def test_title_priority_and_no_substring_match():
     request = Request(topic="RAG factuality", max_papers=3)
     papers = [
-        Paper(id="a", title="Graph fragments", abstract="fragmentation", source="arxiv"),
-        Paper(id="b", title="RAG factuality", source="arxiv"),
-        Paper(id="c", title="General survey", abstract="RAG factuality", source="arxiv"),
+        Paper(id="a", year=2024, title="Graph fragments", abstract="fragmentation", source="arxiv"),
+        Paper(id="b", year=2024, title="RAG factuality", source="arxiv"),
+        Paper(id="c", year=2024, title="General survey", abstract="RAG factuality", source="arxiv"),
     ]
     result = select(papers, request, ["RAG factuality", "faithfulness evaluation"])
     assert [p.id for p in result] == ["b", "c", "a"]

@@ -140,7 +140,7 @@ def publication_markdown(state):
     entries = []
     for paper in papers:
         for i, item in enumerate((e for e in evidence.values() if e["paper_id"] == paper["id"]), 1):
-            location = f"第 {item['page']} 页" if item.get("page") else "摘要/示例段落"
+            location = f"第 {item['page']} 页" if item.get("page") else "摘要"
             entries.append(
                 f"[{numbers[paper['id']]}-{i}] 文献 [{numbers[paper['id']]}] · "
                 f"{location} · {item.get('dimension', '')}\n\n{item.get('quote', '')}"
@@ -288,9 +288,7 @@ def report_pdf(task):
         p(task["topic"], title),
         p("专题文献综述 · " + task.get("created", "")[:10], small),
         p(
-            "合成演示：不代表真实文献或模型质量。"
-            if task.get("request", {}).get("mode") == "demo"
-            else "基于实际获取材料生成的研究初稿；引用与综合判断需人工核验。",
+            "调研初稿，引用与综合判断仍需人工核验。",
             small,
         ),
         Spacer(1, 6),

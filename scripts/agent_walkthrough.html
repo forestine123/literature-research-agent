@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
+<title>知序 · 文献调研 Agent 源码导览</title>
+<style>
+:root{--ink:#152c37;--green:#006d61;--line:#d7e3df;--amber:#9e5211;--paper:#f4f7f5;--mono:Consolas,"Microsoft YaHei",monospace}
+*{box-sizing:border-box}
+body{margin:0;background:var(--paper);color:var(--ink);font:15px/1.55 "Microsoft YaHei UI","Microsoft YaHei",sans-serif}
+main{width:min(1440px,94%);margin:auto;padding:23px 0 20px}
+header,.row,nav,.switch,.boxhead{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+header,.row,.boxhead{justify-content:space-between}
+h1,h2,p{margin:0}
+h1{font-size:clamp(23px,2vw,31px);letter-spacing:-.6px}
+h2{font-size:22px;margin:6px 0 10px;line-height:1.4}
+small,.muted{font-size:13px;color:#526974}
+.mark{display:inline-flex;background:var(--green);color:white;font-size:15px;border-radius:10px;padding:7px 9px;vertical-align:middle;letter-spacing:2px;margin-right:10px}
+.badge{color:var(--green);font-weight:bold;font-size:13px;display:flex;align-items:center;gap:7px}
+.badge:before{content:"";width:8px;height:8px;border-radius:50%;background:#169a77}
+button,select{color:inherit;font:inherit;cursor:pointer;background:white;border:1px solid var(--line);border-radius:8px;padding:7px 13px}
+button:hover,select:hover{background:#ecf5ef;border-color:#89b2a7}
+button:focus-visible,select:focus-visible{outline:3px solid #d69735;outline-offset:2px}
+button[aria-pressed=true]{background:var(--green);color:white;border-color:var(--green)}
+button:disabled{cursor:default;opacity:.38}
+nav{margin:15px 0 13px;gap:6px;font-size:14px}
+nav .muted{margin-left:auto}
+.track{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));position:relative}
+.node{position:relative;margin:0 8%;text-align:left;padding:11px 13px;line-height:1.4;border-radius:12px;box-shadow:0 2px 4px #34695608}
+.node b{display:block;font-size:clamp(15px,1.3vw,20px);margin-top:3px}
+.node span,#eyebrow{font:600 14px/1.5 var(--mono);color:var(--green)}
+.node[aria-pressed=true] span{color:#97f0cf}
+.node:not(:last-child):after{position:absolute;content:"→";left:100%;width:19%;top:50%;transform:translateY(-55%);color:#5e787b;text-align:center;font:22px/1 sans-serif}
+.paths{position:relative;height:64px;color:var(--amber);font-size:13px}
+.paths svg{width:100%;height:100%;position:absolute;inset:0}
+.paths span{position:absolute;background:var(--paper);padding:0 10px;transform:translate(-50%,-50%)}
+.paths span:nth-of-type(1){top:28%;left:30%}
+.paths span:nth-of-type(2){top:76%;left:56%}
+.grid{display:grid;grid-template-columns:minmax(325px,32%) minmax(0,1fr);gap:15px}
+aside,.viewer{border-radius:15px;border:1px solid var(--line);background:white;overflow:hidden}
+aside{padding:21px 22px;display:flex;flex-direction:column;min-width:0}
+aside p{line-height:1.77}
+dl{font-size:14px;margin:15px 0}
+dt{color:var(--green);font-weight:bold;margin-top:9px}
+dd{margin:3px 0 5px;overflow-wrap:anywhere}
+#actual{padding:13px;background:#edf6f2;border-left:3px solid var(--green);border-radius:3px 8px 8px 3px;font-size:14px;line-height:1.7;margin:1px 0 18px;overflow-wrap:anywhere}
+aside .row{margin-top:auto;font-size:14px}
+.viewer{display:flex;flex-direction:column;color:#e5eeef;background:#142c36;border-color:#142c36}
+.boxhead{padding:10px 15px;border-bottom:1px solid #39505c;font-size:14px}
+.switch{gap:1px}
+.switch button{background:none;color:#bacacf;border:0}
+.switch button:hover,.switch button[aria-pressed=true]{background:#304e58;color:white}
+select{max-width:100%;color:#ceeee2;background:#1c3942;border-color:#48646b;font:14px var(--mono)}
+select:hover{background:#284650}
+#path{padding:12px 18px 0;font:13px/1.5 var(--mono);color:#a0c6cb;overflow-wrap:anywhere}
+pre{margin:0;padding:12px 20px 22px;white-space:pre-wrap;overflow-wrap:anywhere;overflow:auto;max-height:clamp(360px,51vh,760px);font:14px/1.65 var(--mono);tab-size:4;scrollbar-color:#53717c transparent}
+.line{display:block;position:relative;padding-left:4ch;min-height:1.65em}
+.line:before{content:attr(data-line);position:absolute;left:-.5ch;width:3ch;text-align:right;color:#83a2ae;user-select:none}
+.kw{color:#fbbd96}.str{color:#a0edd1}.comment{color:#a0b5bd}
+footer{margin-top:13px;font-size:13px;color:#526974}
+@media(max-width:930px){
+.grid{grid-template-columns:1fr}.node{margin:0 6%;padding:10px 7px}.node:not(:last-child):after{width:14%;font-size:15px}
+.node span{font-size:12px}.paths{font-size:12px}nav .muted{display:none}aside{padding:16px}
+}
+@media(max-width:640px){
+main{padding-top:14px}header{gap:5px}.track{display:flex;gap:5px;flex-wrap:wrap}.node{margin:0;flex:1 1 28%;padding:7px}.node:after{display:none}
+.node b{font-size:14px}.node span{font-size:12px}.paths{height:auto;margin:8px 0 13px}
+.paths svg{display:none}.paths span{position:static;display:block;transform:none;padding:0}
+.paths span:before{content:"↩ 返回检索 · "}nav button,.switch button{font-size:13px;padding:6px 8px}
+.boxhead{padding:8px}.boxhead select{width:100%}pre{font-size:13px;padding:10px}
+}
+</style>
+</head>
+<body>
+<main>
+<header><h1><span class="mark">知序</span>文献调研 Agent 源码导览</h1>
+<div class="badge">五阶段工作流</div></header>
+<nav>
+<button data-key="graph">图与状态</button><button data-key="planning">选题与项目</button><button data-key="tools">工具与模型</button><button data-key="conversation">对话与记忆</button>
+<button data-key="proof">证据回查</button><span class="muted">选择节点查看源码与本轮产物 · ← → 切换</span>
+</nav>
+<div class="track" id="track" aria-label="LangGraph 五个节点"></div>
+<div class="paths">
+<svg aria-hidden="true" viewBox="0 0 1000 64" preserveAspectRatio="none" fill="none" stroke="currentColor" stroke-width="1.35">
+<path d="M500 0 V10 Q500 18 492 18 H119 Q111 18 111 10 V2 M900 0 V40 Q900 48 892 48 H97 Q89 48 89 40 V2" stroke-dasharray="5 3"/>
+<path d="M106 7 L111 2 L116 7 M84 7 L89 2 L94 7"/></svg>
+<span>分析提出补检索词</span><span>本节全部被驳回，仍有补检索预算</span>
+</div>
+<div class="grid">
+<aside aria-live="polite">
+<div id="eyebrow"></div><h2 id="heading"></h2><p id="explain"></p>
+<dl><dt id="inLabel"></dt><dd id="input"></dd><dt id="outLabel"></dt><dd id="output"></dd></dl>
+<div id="actual"></div>
+<div class="row"><button id="prev">← 上一步</button><small id="progress"></small><button id="next">下一步 →</button></div>
+</aside>
+<section class="viewer" aria-label="代码和运行结果">
+<div class="boxhead">
+<div class="switch"><button data-view="code">源码</button><button data-view="data">本轮产物</button><button data-view="log">执行记录</button></div>
+<select id="symbol" aria-label="选择源码"></select>
+</div>
+<div id="path"></div><pre id="body" tabindex="0"></pre>
+</section>
+</div>
+<footer>虚线表示可选的补检索路径。两条路径都仅对在线检索任务开放，且须同时满足篇数和轮次限制。讲解页读取已完成的调研记录，源码取自当前项目。</footer>
+</main>
+<script>
+const run = RUN_DATA_PLACEHOLDER;
+const $ = id => document.getElementById(id);
+const s = run.state, proof = run.proof;
+const pages = {
+ planning:["选题与项目","右侧助手怎样修改左侧草稿？","选题图先识别聊天、改表单、拟题或讨论等意图。日常聊天可直接作答。选题需要材料时再调用已配置的搜索服务。","输入","当前草稿、候选、附件清单、历史摘要和近期对话。","写入范围","只应用用户要求更改的字段。编辑时提示非法年份或篇数，启动时由服务器再校验。选题网页与正文证据分开保存。","打开 projects_router 看空白复用和回收站，切换到 Store.create 看草稿如何原地转为调研版本。",{compiled_graph:run.planning_graph}],
+ conversation:["对话与记忆","刷新之后如何接着聊？","对话图读取当前版本，区分自己写的章节和外部文献，再检索原文并核对引用。回复任务与浏览器连接分开运行。","输出","LiveAnswer 只传回答正文。流结束后保存完整结果。草稿页刷新可接回未写入的回复。","上下文","prepare_memory 压缩已有完整轮次，摘要与近期原话一起交给模型。原文保留在 SQLite，摘要不能作为证据。","源码可切换查看对话图、增量压缩、流式协议和回复恢复。这里只展示图结构，不展示私人聊天。",{compiled_graph:run.conversation_graph}],
+ graph:["图与状态","一张图如何驱动五个阶段？","Engine 负责一次任务。build_graph 把五个函数注册到同一张图。每步接收上一节点的产物，运行时再注入模型、工具与存储回调。","图内状态","GraphState 保存论文、证据、章节及进度。检查点只保存可序列化的数据。","条件边","analyse 和 write 都检查 next_queries。有补检索词就回到 search，否则分别进入 outline 和 END。","阶段记录  "+(run.sequence.join(" → ")||"此版本没有阶段事件")+"。查看右侧 stage_node 可见跳过已完成阶段的逻辑。",{edges:run.edges,done:s.done,round:s.round,next_queries:s.next_queries}],
+ search:["规划与检索","哪些文献进入候选集？","已有计划优先复用。调用模型制定计划，再并发检索不同来源。可按需同时读取指定 PDF。年份只筛选在线结果，在线篇数与附件合计最多 15 篇。","输入","Request 中的主题、关注点、来源、年份和数量限制，或上轮的 next_queries。","写入状态","plan、papers、diagnostics、round。按 DOI 或规范化标题合并同一论文，补检索时保留旧论文。","本轮使用 "+s.papers.length+" 篇文献。第一个查询词为“"+s.plan.queries[0]+"”。",{plan:s.plan,papers:s.papers,diagnostics:s.diagnostics}],
+ read:["阅读与提取","如何把一句原文变成证据？","筛选摘要后解析 PDF，按物理页分块并建索引。过长时保留首尾和高相关块。抽取后必须在指定块中找到引文，才为它分配证据编号。","输入","候选论文 papers，已经有 readings 记录的论文会跳过。","写入状态","readings 保留块与覆盖范围，evidence 保存结论、原文、论文 ID、块 ID 和可用页码。","本轮用 "+s.vector_mode+" 建索引，得到 "+s.evidence.length+" 条证据。阅读覆盖按论文单独记录。",{readings:s.readings,evidence:s.evidence}],
+ analyse:["多文献分析","能直接比较不同论文的结果吗？","先复核各篇的引文，再围绕子主题和全局问题综合。模型须区分不同数据集和实验设置，程序校验每条结论引用的证据是否存在。","输入","已核对原文的 evidence、论文元数据和计划中的 subtopics。","写入状态","audited_papers、subanalyses、analysis。全局提出新检索词且预算允许时启动下一轮。","本次综合分析记录了 "+s.analysis.claims.length+" 条结论。",{analysis:s.analysis,audited_papers:s.audited_papers,next_queries:s.next_queries}],
+ outline:["组织大纲","每一章可以引用哪些证据？","根据全局分析安排章节。每章保存标题和允许引用的证据编号。程序核对全部编号，发现未知证据就要求模型修正。","输入","topic、analysis、evidence。","写入状态","outline.sections 中每一项都是 SectionPlan，写作节点据此截取本章材料。","本轮使用 "+s.outline.sections.length+" 个章节。首章引用 "+s.outline.sections[0].evidence_ids.join("、")+"。",s.outline],
+ write:["写作与审查","审查不通过时如何处理？","每节初稿最多修订两次，仍不受支持的段落会被删除。全节被驳回时尝试补检索，预算不足则保留已写章节并停止。","输入","章节证据白名单和全局阅读覆盖。摘要、引言与结论另做审查。","写入状态","每写完一节就保存 sections。最终由 render_report 生成 Markdown，Engine 归档报告。","本轮生成 "+s.sections.length+" 节正文。model_reviewed 标记章节审查状态。",{sections:s.sections,report:s.report}],
+ tools:["工具与模型","工具由谁调用？","节点按代码分支调用 ResearchTools。每次调用用同一个 call_id 关联开始和结束事件。模型请求由 ModelClient 单独管理预算、校验和重试。","工具调用","学术检索、论文获取与 PDF 解析、文献片段索引、相关片段检索。","其他组件","SQLite 保存进度，Chroma 保存向量。Pydantic 检查输出结构，证据规则校验原文和引用范围。","模型用量来自本轮状态。展开执行记录可查阅已保存的事件。",{vector_mode:s.vector_mode,usage:s.usage,events:run.events.filter(e=>e.message.includes("索引"))}],
+ proof:["证据回查","正文第一段的依据在哪里？","从段落的 evidence_ids 找到证据，再按 paper_id 与 block_id 定位材料。讲解脚本实际验证了保存的 quote 出现在对应原文中。","引用链",proof.evidence.id+" → "+proof.evidence.paper_id+" → "+proof.block.id,"原文",proof.block.text,"定位通过只说明原文存在。结论是否符合语境，还需要人工核验。",proof]
+};
+
+const order = ["graph","planning",...run.stages,"tools","conversation","proof"];
+let key, view;
+for (const [i,name] of run.stages.entries()){
+  const b=document.createElement("button");
+  b.className="node"; b.dataset.key=name;
+  const label=document.createElement("span"), title=document.createElement("b");
+  label.textContent="0"+(i+1)+"  "+name; title.textContent=pages[name][0];
+  b.append(label,title); $("track").append(b);
+}
+function showPage(name){
+  key=name;
+  const i=order.indexOf(key), info=pages[key];
+  $("eyebrow").textContent=info[0]+"  /  "+key;
+  ["heading","explain","inLabel","input","outLabel","output","actual"].forEach((id,n)=>$(id).textContent=info[n+1]);
+  $("progress").textContent=(i+1)+" / "+order.length;
+  $("prev").disabled=i===0; $("next").disabled=i===order.length-1;
+  document.querySelectorAll("[data-key]").forEach(b=>b.setAttribute("aria-pressed",b.dataset.key===key));
+  const names=Object.keys(run.sources[key==="proof"?"read":key]);
+  $("symbol").replaceChildren(...names.map(n=>new Option(n,n)));
+  if(key==="proof")$("symbol").value="verified_findings";
+  showView(key==="proof"?"data":"code");
+}
+function showView(name){
+  view=name;
+  document.querySelectorAll("[data-view]").forEach(b=>b.setAttribute("aria-pressed",b.dataset.view===view));
+  const auxiliary=["conversation","planning"].includes(key);
+  document.querySelector('[data-view="log"]').hidden=auxiliary;
+  document.querySelector('[data-view="data"]').textContent=auxiliary?"图结构":"本轮产物";
+  $("symbol").hidden=view!=="code";
+  const body=$("body");body.replaceChildren();
+  if(view==="code"){
+    const snippet=run.sources[key==="proof"?"read":key][$("symbol").value];
+    $("path").textContent="workbench/"+snippet.path+"  ·  L"+snippet.line;
+    snippet.code.trimEnd().split("\n").forEach((text,i)=>{
+      const line=document.createElement("span");line.className="line";line.dataset.line=snippet.line+i;
+      const rx=/(#[^\n]*|"""[^"]*"""|"(?:\\.|[^"\\])*"|'[^']*'|\b(?:await|async|def|for|in|if|else|elif|return|class|or|and|not|is|raise|try|except|from|import|continue|break|yield|None|True|False)\b)/g;
+      text.split(rx).forEach((token,n)=>{
+        if(n%2===0){line.append(token);return}
+        const el=document.createElement("span");
+        el.className=token[0]==="#"?"comment":/^["']/.test(token)?"str":"kw";
+        el.textContent=token;line.append(el);
+      });
+      body.append(line);
+    });
+  }else if(view==="data"){
+    $("path").textContent=auxiliary?"LangGraph · Mermaid":key==="graph"?"编译图的边与本次运行状态":"任务记录 · "+pages[key][0];
+    body.textContent=auxiliary?pages[key][8].compiled_graph:JSON.stringify(pages[key][8],null,2);
+  }else{
+    const log=run.events.filter(e=>!run.stages.includes(key)||e.stage===key);
+    $("path").textContent="SQLite 事件 · "+log.length+" 条";
+    body.textContent=log.map(e=>e.stage.padEnd(9)+"  "+e.message).join("\n");
+  }
+  body.scrollTop=0;
+}
+function step(n){const target=order[order.indexOf(key)+n];if(target)showPage(target)}
+document.querySelectorAll("[data-key]").forEach(b=>b.onclick=()=>showPage(b.dataset.key));
+document.querySelectorAll("[data-view]").forEach(b=>b.onclick=()=>showView(b.dataset.view));
+$("prev").onclick=()=>step(-1);$("next").onclick=()=>step(1);
+$("symbol").onchange=()=>showView("code");
+document.addEventListener("keydown",e=>{
+  if(e.target.tagName==="SELECT"||e.altKey||e.metaKey||e.ctrlKey)return;
+  if(e.key==="ArrowRight")step(1);
+  if(e.key==="ArrowLeft")step(-1);
+});
+showPage("graph");
+</script>
+</body>
+</html>

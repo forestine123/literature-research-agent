@@ -11,8 +11,6 @@ def cell(value: str) -> str:
 
 def render_markdown(report: ResearchReport) -> str:
     lines = ["# 文献调研流程报告", "", f"主题：{cell(report.topic)}", ""]
-    if report.mode == "demo":
-        lines += ["> 离线演示：全部材料均为项目自建合成示例，未进行在线检索或真实模型分析。", ""]
     lines += [
         "验证范围：仅检查证据片段存在于对应段落，未进行语义支持性核验。",
         "",
