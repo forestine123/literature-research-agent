@@ -65,11 +65,13 @@ class ResearchTools:
             )
         return papers
 
-    async def search(self, queries: list[str]) -> tuple[list[Paper], list[dict]]:
+    async def search(
+        self, queries: list[str], *, stage: str = "search"
+    ) -> tuple[list[Paper], list[dict]]:
         request = self.request
         return await self.call(
             "学术检索",
-            "search",
+            stage,
             {
                 "queries": queries,
                 "sources": request.sources,
@@ -79,7 +81,9 @@ class ResearchTools:
             lambda value: {"candidates": len(value[0]), "sources": value[1]},
         )
 
-    async def discover(self, queries: list[str]) -> tuple[list[Paper], list[dict]]:
+    async def discover(
+        self, queries: list[str], *, stage: str = "search"
+    ) -> tuple[list[Paper], list[dict]]:
         request = self.request
         if (
             not request.include_online
@@ -90,7 +94,7 @@ class ResearchTools:
         query = "site:arxiv.org " + " ".join(queries[:2])[:240]
         return await self.call(
             "联网检索论文",
-            "search",
+            stage,
             {"query": query, "source": "arxiv"},
             lambda: self.searcher.discover(query, request),
             lambda value: {"candidates": len(value[0]), "sources": value[1]},

@@ -99,11 +99,12 @@ def display_report(state):
 def render_report(request, state):
     frontmatter = state.get("frontmatter", {})
     analysis = state.get("analysis", {})
+    parts = state.get("reviewed_parts", {})
     lines = [f"# {safe(request.topic)}", "", "## 摘要", ""]
     if frontmatter:
         lines += [safe(frontmatter["abstract"]["text"]), ""]
     else:
-        for claim in analysis.get("claims", [])[:2]:
+        for claim in parts.get("abstract") or analysis.get("claims", [])[:2]:
             lines += [
                 safe(claim["text"]) + " " + " ".join(f"[{eid}]" for eid in claim["evidence_ids"]),
                 "",
@@ -116,13 +117,17 @@ def render_report(request, state):
         ),
         "",
     ]
-    if frontmatter:
+    introduction = frontmatter.get("introduction") or parts.get("introduction")
+    if introduction:
         lines += ["## 引言", ""]
-        for claim in frontmatter["introduction"]:
+        for claim in introduction:
             lines += [
                 safe(claim["text"]) + " " + " ".join(f"[{eid}]" for eid in claim["evidence_ids"]),
                 "",
             ]
+    elif state.get("sections"):
+        structure = "、".join(safe(section["title"]) for section in state["sections"])
+        lines += ["## 引言", "", f"围绕“{safe(request.topic)}”，本文依次讨论{structure}。", ""]
     scope = study_scope(state)
     if scope:
         lines += ["## 文献范围与比较方法", "", scope, ""]
@@ -151,7 +156,9 @@ def render_report(request, state):
             cells.append("；".join(safe(e["claim"]) + f" [{e['id']}]" for e in findings) or "—")
         lines.append("| " + safe(paper["title"]) + " | " + " | ".join(cells) + " |")
     lines += ["", "## 结论与展望", ""]
-    for claim in frontmatter.get("conclusion", analysis.get("claims", [])[-3:]):
+    for claim in (
+        frontmatter.get("conclusion") or parts.get("conclusion") or analysis.get("claims", [])[-3:]
+    ):
         lines += [
             safe(claim["text"]) + " " + " ".join(f"[{eid}]" for eid in claim["evidence_ids"]),
             "",

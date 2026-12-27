@@ -20,6 +20,7 @@ from .agent.state import GraphState, restore_state
 from .agent.tools import ResearchTools
 from .manuscript import publication_state
 from .model import ModelClient, ModelError
+from .reading import FulltextPause
 from .schemas import STAGES, Request
 from .store import Store
 
@@ -52,6 +53,8 @@ class Engine:
         self.stage = task["stage"]
         self.request = Request.model_validate(task["request"])
         self.state = restore_state(task["state"])
+        if "screenings" not in task["state"] and self.stage == "read":
+            self.state["screenings"] = store.previous_screenings(task_id)
         if self.stage == "write" and self.state["sections"] and not self.state.get("frontmatter"):
             self.state["frontmatter_issues"] = store.last_frontmatter_issues(task_id)
         self.usage = store.latest_usage(task_id) or self.state["usage"]
@@ -92,7 +95,7 @@ class Engine:
                 await asyncio.to_thread(self.tools.verify_fulltexts, self.state)
             self.state = await build_graph().ainvoke(
                 self.state,
-                config={"recursion_limit": len(STAGES) * self.request.max_rounds + 2},
+                config={"recursion_limit": len(STAGES) + 2},
                 context=self,
             )
             self.check()
@@ -108,6 +111,8 @@ class Engine:
             )
             self.store.status(self.task_id, "completed")
             self.emit("completed", "write", "报告已生成；语义支持仍需人工核验")
+        except FulltextPause as exc:
+            self._stop("paused", str(exc), "已保存阅读进度")
         except Interrupted as exc:
             self._stop("cancelled", str(exc), "已保存停止现场")
         except Exception as exc:

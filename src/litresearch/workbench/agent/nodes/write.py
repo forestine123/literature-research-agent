@@ -4,11 +4,11 @@ import asyncio
 from collections import Counter
 
 from ... import prompts
-from ...schemas import FrontMatter, Plan, Review, Section
+from ...schemas import Claim, FrontMatter, Review, Section
 from ..context import AgentContext
 from ..evidence import validate_claims, validate_review
 from ..report import render_report
-from ..state import GraphState, begin_supplement, can_supplement
+from ..state import GraphState
 
 MAX_REVISIONS = 2
 
@@ -34,8 +34,10 @@ def corpus_context(state: GraphState) -> dict:
     }
 
 
-async def reviewed_section(state: GraphState, ctx: AgentContext, data: dict) -> Section | None:
-    """返回通过审查的段落。仅在已安排补检索时返回 None。"""
+async def reviewed_section(
+    state: GraphState, ctx: AgentContext, data: dict
+) -> tuple[Section, bool]:
+    """返回本节正文及是否通过段落审查。修订只涉及当前章节。"""
     plan = data["section"]
     allowed = plan["evidence_ids"]
     instruction, feedback = prompts.DRAFT, {}
@@ -75,7 +77,7 @@ async def reviewed_section(state: GraphState, ctx: AgentContext, data: dict) -> 
             },
         )
         if review.approved:
-            return section
+            return section, True
         instruction = prompts.REVISE
         feedback = {"previous": section.model_dump(), "issues": review.issues}
 
@@ -87,18 +89,28 @@ async def reviewed_section(state: GraphState, ctx: AgentContext, data: dict) -> 
         state["warnings"].append(
             f"《{plan['title']}》两轮修订后移除 {len(rejected)} 个未通过支持性审查的段落"
         )
-        return Section(paragraphs=kept)
-    if not can_supplement(state, ctx.request):
-        raise ValueError("本节全部段落未通过证据审查，已保留此前章节")
-    ctx.check()
-    search_plan = await ctx.model.json(
-        "search",
-        prompts.SUPPLEMENT,
-        {"topic": ctx.request.topic, "section": plan["title"], "issues": review.issues},
-        Plan,
-    )
-    begin_supplement(state, search_plan.queries[:2])
-    return None
+        return Section(paragraphs=kept), True
+
+    # 不发布被驳回的推断。仅摘录本章已逐条复核、可在原页上定位的材料。
+    titles = {p["id"]: p["title"] for p in state["papers"]}
+    excerpts = {}
+    for item in data["evidence"]:
+        pid = item["paper_id"]
+        if pid in excerpts or pid not in state["audited_papers"] or not item.get("page"):
+            continue
+        if item["id"] not in allowed or not item["quote"].strip():
+            continue
+        excerpts[pid] = Claim(
+            text=f"《{titles[pid]}》第{item['page']}页记载：“{item['quote']}”",
+            evidence_ids=[item["id"]],
+        )
+        if len(excerpts) == 2:
+            break
+    if not excerpts:
+        raise ValueError("本节未通过审查且没有可核对的原文，已保留此前章节")
+    state["warnings"].append(f"《{plan['title']}》未通过章节审查，仅保留可定位的原文摘录")
+    ctx.emit("fallback", "write", f"《{plan['title']}》已改用复核过的原文摘录")
+    return Section(paragraphs=list(excerpts.values())), False
 
 
 async def write_frontmatter(state: GraphState, ctx: AgentContext) -> None:
@@ -118,6 +130,8 @@ async def write_frontmatter(state: GraphState, ctx: AgentContext) -> None:
         "evidence": evidence,
     }
     feedback = state.get("frontmatter_issues", [])
+    accepted = state.setdefault("reviewed_parts", {})
+    rejected_texts = set(state.get("rejected_editorial_texts", []))
     for _ in range(2):
         ctx.check()
         result = await ctx.model.json(
@@ -150,7 +164,32 @@ async def write_frontmatter(state: GraphState, ctx: AgentContext) -> None:
             return
         feedback = review.issues
         state["frontmatter_issues"] = feedback
-    state["warnings"].append("首尾内容未通过模型证据审查，采用已有分析的抽取式摘要与结论")
+        # 审查下标依次对应摘要、引言和结论。按完整部分保存，避免丢掉前一稿已通过的引言。
+        rejected_texts.update(claims[i].text for i in review.rejected_paragraphs)
+        state["rejected_editorial_texts"] = sorted(rejected_texts)
+        for key, paragraphs in (
+            ("abstract", [result.abstract]),
+            ("introduction", result.introduction),
+            ("conclusion", result.conclusion),
+        ):
+            if all(p.text not in rejected_texts for p in paragraphs):
+                accepted[key] = [p.model_dump() for p in paragraphs]
+            elif any(p["text"] in rejected_texts for p in accepted.get(key, [])):
+                accepted.pop(key, None)
+        if all(accepted.get(k) for k in ("abstract", "introduction", "conclusion")):
+            combined = FrontMatter(
+                abstract=accepted["abstract"][0],
+                keywords=result.keywords,
+                introduction=accepted["introduction"],
+                conclusion=accepted["conclusion"],
+            )
+            validate_claims([combined.abstract, *combined.introduction, *combined.conclusion], ids)
+            state["frontmatter"] = combined.model_dump()
+            state["frontmatter_issues"] = []
+            ctx.save("write", "已合并各轮通过审查的摘要、引言与结论", state)
+            return
+        ctx.save("write", "已保存首尾审查结果", state)
+    state["warnings"].append("首尾内容部分未通过审查，缺失部分改用已核验材料")
 
 
 async def write(state: GraphState, ctx: AgentContext) -> None:
@@ -163,15 +202,13 @@ async def write(state: GraphState, ctx: AgentContext) -> None:
             continue
         material = [evidence[eid] for eid in plan["evidence_ids"]]
         data = {"topic": ctx.request.topic, "section": plan, "evidence": material, **corpus}
-        section = await reviewed_section(state, ctx, data)
-        if section is None:
-            return
+        section, reviewed = await reviewed_section(state, ctx, data)
         validate_claims(section.paragraphs, plan["evidence_ids"])
         state["sections"].append(
             {
                 "title": plan["title"],
                 **section.model_dump(),
-                "model_reviewed": True,
+                "model_reviewed": reviewed,
             }
         )
         ctx.save("write", f"第 {index + 1} 节写作完成", state)

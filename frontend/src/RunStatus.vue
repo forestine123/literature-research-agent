@@ -41,7 +41,7 @@ const heading = computed(
 );
 const detail = computed(() => {
   if (props.task.status === "completed") return "可以阅读报告、回查原文，或在右侧继续聊这个课题。";
-  if (props.task.status === "paused") return "已保存进度，继续时会从最近的检查点开始。";
+  if (props.task.status === "paused") return props.task.error || "已保存进度，继续时会从最近的检查点开始。";
   if (props.task.status === "cancelled") return "已完成的材料仍可查看。";
   if (!active.value) return props.task.error || "可以从已有检查点继续，详细记录保留在执行链路中。";
   if (props.connection === "reconnecting")

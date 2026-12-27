@@ -5,7 +5,7 @@ from ...model import OutputLimitError
 from ...schemas import Analysis, EvidenceAudit
 from ..context import AgentContext
 from ..evidence import audit_material, balanced_evidence, original_quote, validate_claims
-from ..state import GraphState, begin_supplement, can_supplement
+from ..state import GraphState
 from .material import evidence_window
 
 
@@ -113,7 +113,4 @@ async def analyse(state: GraphState, ctx: AgentContext) -> None:
     analysis = await synthesize(state, ctx)
 
     state["analysis"] = analysis.model_dump()
-    if analysis.followup_queries and can_supplement(state, ctx.request):
-        begin_supplement(state, analysis.followup_queries)
-    else:
-        state["warnings"].extend("证据局限：" + gap for gap in analysis.gaps)
+    state["warnings"].extend("证据局限：" + gap for gap in analysis.gaps)
