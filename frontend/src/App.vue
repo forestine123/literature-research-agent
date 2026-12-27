@@ -314,7 +314,25 @@ const levels: Record<string, string> = {
   unavailable: "未取得全文",
 };
 const state = computed(() => current.value?.state || {});
-const runWarnings = computed(() => [...new Set<string>(state.value.warnings || [])]);
+// 部分阅读属于正常流程。新旧任务都按结构化数据展示覆盖情况，保留真正的异常。
+const runWarnings = computed(() =>
+  [...new Set<string>([
+    ...(state.value.warnings || []),
+    ...(state.value.papers || []).flatMap(
+      (paper: Data) => state.value.readings?.[paper.id]?.warnings || [],
+    ),
+  ])].filter(
+    (note) => !/^全文共\s*\d+\s*块，本轮分析\s*\d+\s*块/.test(note),
+  ),
+);
+const readingCoverage = computed(() =>
+  (state.value.papers || []).flatMap((paper: Data, index: number) => {
+    const reading = state.value.readings?.[paper.id];
+    const total = reading?.blocks?.length;
+    if (!total || !reading.analysed_blocks?.length) return [];
+    return [{ id: paper.id, number: index + 1, read: reading.analysed_blocks.length, total }];
+  }),
+);
 const chat = ref<InstanceType<typeof ChatPane> | null>(null);
 const selectedText = ref("");
 const reportTitles = computed(() =>
@@ -1527,15 +1545,8 @@ onUnmounted(() => {
                       <button class="text-button" @click="chat?.focusOn('paper', paper.id, paper.title)">
                         问这篇论文
                       </button>
-                      <span>相关度 {{ paper.score }}</span
-                      ><span v-if="state.readings?.[paper.id]?.blocks?.length"
-                        >分析 {{ state.readings[paper.id].analysed_blocks.length }} /
-                        {{ state.readings[paper.id].blocks.length }} 块</span
-                      >
+                      <span>相关度 {{ paper.score }}</span>
                     </div>
-                    <p v-for="warning in state.readings?.[paper.id]?.warnings" class="warning-text">
-                      {{ warning }}
-                    </p>
                   </div>
                 </div>
                 <details v-if="state.skipped_papers?.length" class="skipped-papers">
@@ -1629,8 +1640,16 @@ onUnmounted(() => {
                   {{ totals.calls }} 次调用 · {{ totals.tokens.toLocaleString() }} tokens
                 </div>
                 <ExecutionTrace :task="current" :events="events" @navigate="navigateArtifact" />
-                <details v-if="runWarnings.length || state.diagnostics?.length" class="raw-events run-notes">
+                <details
+                  v-if="runWarnings.length || readingCoverage.length || state.diagnostics?.length"
+                  class="raw-events run-notes"
+                >
                   <summary>检索与核验记录</summary>
+                  <ul v-if="readingCoverage.length" class="reading-coverage">
+                    <li v-for="item in readingCoverage" :key="item.id">
+                      文献 {{ String(item.number).padStart(2, "0") }} · {{ item.read }} / {{ item.total }} 块
+                    </li>
+                  </ul>
                   <ul v-if="runWarnings.length">
                     <li v-for="warning in runWarnings" :key="warning">{{ warning }}</li>
                   </ul>
