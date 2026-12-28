@@ -39,17 +39,17 @@ def test_completed_reply_survives_restart_until_ack_and_summary_follows_task(tmp
     store = app.state.store
     calls = []
 
-    async def post(self, stage, instruction, data, schema, validator=None):
+    async def post(self, stage, instruction, data, schema, validator=None, **kwargs):
         calls.append((schema.__name__, data))
         if schema.__name__ == "Digest":
-            assert data["turns"][0]["question"] == "记住代号白鹭"
+            assert data["turns"][0]["question"] == "闲聊，记住代号白鹭"
             return schema(summary="代号白鹭")
-        if schema.__name__ == "SearchIntent":
+        if schema.__name__ == "FreeReply":
             if len(calls) > 1:
                 assert data["conversation_summary"] == "代号白鹭"
-                assert data["history"][0]["content"] == "记住代号白鹭"
+                assert data["history"][0]["content"] == "闲聊，记住代号白鹭"
             self.live.update("收到")
-            return schema(action="chat", answer="收到，白鹭。")
+            return schema(answer="收到，白鹭。")
         assert schema.__name__ == "ChatAnswer"
         assert data["conversation_summary"] == "代号白鹭"
         return schema(answer="这个项目叫白鹭。", evidence_ids=[], uses_paper_facts=False)
@@ -60,7 +60,7 @@ def test_completed_reply_survives_restart_until_ack_and_summary_follows_task(tmp
         base = "/api/projects/" + pid
         chat = base + "/discussion"
         memory = "/api/context/" + pid
-        state = {"chatDraft": "记住代号白鹭"}
+        state = {"chatDraft": "闲聊，记住代号白鹭"}
         save(client, pid, state)
         response = client.post(
             chat,
@@ -79,7 +79,7 @@ def test_completed_reply_survives_restart_until_ack_and_summary_follows_task(tmp
     with TestClient(create_app(tmp_path)) as client:
         assert done(client.get(chat)) == first
         assert len(calls) == 1
-        state = {"turns": [first], "chatDraft": "还记得吗"}
+        state = {"turns": [first], "chatDraft": "闲聊，还记得吗"}
         save(client, pid, state, 1)
         assert client.get(chat).status_code == 204
         result = client.post(memory + "/compress").raise_for_status().json()

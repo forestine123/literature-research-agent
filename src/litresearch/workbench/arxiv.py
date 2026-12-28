@@ -22,6 +22,7 @@ def arxiv_id(url: str) -> str:
         "arxiv.org",
         "www.arxiv.org",
         "export.arxiv.org",
+        "browse-export.arxiv.org",
         "ar5iv.labs.arxiv.org",
     }:
         return ""

@@ -3,7 +3,7 @@
 import json
 import re
 
-from .context import terms
+from .context import ordinal_number, terms
 
 
 def bounded(rows, char_limit, count_limit):
@@ -21,21 +21,12 @@ def bounded(rows, char_limit, count_limit):
 
 def ordinals(question: str, unit: str) -> set[int]:
     """识别“第一篇和第二篇”“第 3 页”“第十二页”等明确指定的位置。"""
-    digits = "零一二三四五六七八九"
-    results = set()
-    for raw in re.findall(
+    matches = re.findall(
         r"第\s*(\d{1,3}|[一二三四五六七八九]?十[一二三四五六七八九]?|[一二三四五六七八九])\s*"
         + unit,
         question,
-    ):
-        if raw.isdigit():
-            results.add(int(raw))
-        elif "十" in raw:
-            tens, ones = raw.split("十")
-            results.add(10 * digits.index(tens or "一") + digits.index(ones or "零"))
-        else:
-            results.add(digits.index(raw))
-    return results
+    )
+    return {ordinal_number(raw) for raw in matches}
 
 
 def retrieve(state: dict, context: dict) -> dict:
@@ -81,8 +72,17 @@ def retrieve(state: dict, context: dict) -> dict:
             return False
         return not scope.get("block_id") or item.get("block_id") == scope["block_id"]
 
-    items = [e for e in state.get("evidence", []) if in_scope(e)]
-    ranked = sorted(items, key=score, reverse=True)
+    records = state.get("evidence", [])
+    numbers = scope.get("evidence_numbers")
+    if numbers:
+        # 全局展示序号与内部 ID 没有算术关系。先按序号定位，再限制材料量。
+        ranked = [dict(records[n - 1], display_number=n) for n in numbers if 1 <= n <= len(records)]
+    else:
+        ranked = sorted(
+            (dict(e, display_number=n) for n, e in enumerate(records, 1) if in_scope(e)),
+            key=score,
+            reverse=True,
+        )
     if context.get("reviewing_report"):
         # 整体评阅优先实际写入报告的证据，避免不同文献的原文淹没正文。
         evidence = bounded((e for e in ranked if e["id"] in linked), 7500, 12)
@@ -95,6 +95,8 @@ def retrieve(state: dict, context: dict) -> dict:
         if reading.get("level") == "unavailable" or (pid and pid != paper_id):
             continue
         for b in reading.get("blocks", []):
+            if numbers and (paper_id, b["id"]) not in parent_blocks:
+                continue
             item = {
                 "id": f"B-{paper_id}-{b['id']}",
                 "paper_id": paper_id,
@@ -103,7 +105,7 @@ def retrieve(state: dict, context: dict) -> dict:
                 "level": reading.get("level"),
                 "quote": b["text"],
             }
-            if not in_scope(item):
+            if not numbers and not in_scope(item):
                 continue
             relevance = score(item)
             # 只带回命中、明确指定或与候选证据对应的原文，避免上传整本 PDF。

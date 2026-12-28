@@ -65,21 +65,24 @@ function formatSize(bytes: number) {
   <section class="materials" aria-labelledby="materials-title">
     <header>
       <h2 id="materials-title"><FolderOpen :size="17" />调研资料</h2>
-      <div role="group" aria-label="资料来源" class="source-modes">
+      <button v-if="!hasFiles" type="button" class="plain" :disabled="busy"
+        title="支持拖入 PDF，单篇不超过 30 MB，合计最多 15 篇" @click="fileInput?.click()">
+        <Plus :size="16" />添加 PDF
+      </button>
+      <div v-else role="group" aria-label="资料来源" class="source-modes">
         <button
           v-for="(label, key) in modes"
           :key="key"
           type="button"
           :aria-pressed="selectedMode === key"
-          :disabled="busy || (key !== 'online' && !hasFiles) || (key === 'mixed' && !remaining)"
-          :title="key !== 'online' && !hasFiles ? '请先添加 PDF' : undefined"
+          :disabled="busy || (key === 'mixed' && !remaining)"
           @click="chooseMode(key)"
         >
           {{ label }}
         </button>
       </div>
     </header>
-    <div class="online" role="group" aria-label="在线学术来源">
+    <div v-if="selectedMode !== 'local'" class="online" role="group" aria-label="在线学术来源">
       <label v-for="(name, key) in sourceNames" :key="key">
         <input type="checkbox" v-model="sources" :value="key" :disabled="busy || !remaining" />{{ name }}
       </label>
@@ -141,23 +144,10 @@ function formatSize(bytes: number) {
       @change="onFilePick"
       hidden
     />
-    <button
-      v-if="!hasFiles"
-      class="pdf-drop"
-      type="button"
-      :disabled="busy"
-      aria-label="添加 PDF"
-      @click="fileInput?.click()"
-    >
-      <Upload :size="19" />
-      <span v-if="dragging">松开以添加 PDF</span>
-      <span v-else-if="progress" role="status">{{ progress }}</span>
-      <template v-else>
-        <span>拖入 PDF 或<span>点击添加</span></span>
-        <span class="file-limit">最多 {{ paperLimit }} 篇 · 单篇 30 MB</span>
-      </template>
-    </button>
-    <ul v-else class="pdf-list" aria-label="已添加的 PDF">
+    <div v-if="!hasFiles && (dragging || progress)" class="pdf-drop" role="status">
+      <Upload :size="19" />{{ progress || "松开以添加 PDF" }}
+    </div>
+    <ul v-if="hasFiles" class="pdf-list" aria-label="已添加的 PDF">
       <li v-for="file in uploads" :key="file.id">
         <label>
           <input

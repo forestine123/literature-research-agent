@@ -7,7 +7,7 @@ from typing import TypedDict
 from langgraph.graph import END, START, StateGraph
 from langgraph.runtime import Runtime
 
-from ..model import ModelClient
+from ..model import ChatFormatError, ModelClient
 from ..schemas import ChatAnswer
 from .context import prepare_context, terms
 from .prompts import chat_instruction
@@ -23,6 +23,7 @@ class ChatState(TypedDict, total=False):
     context: dict
     answer: ChatAnswer
     sources: list[dict]
+    extractive: bool
 
 
 def prepare(state: ChatState) -> dict:
@@ -77,7 +78,18 @@ def find_material(state: ChatState) -> dict:
                 },
             }
         }
-    return {"context": retrieve(state["task"]["state"], context)}
+    context = retrieve(state["task"]["state"], context)
+    target = context["target"]
+    if target.get("kind") == "paper" and not re.search(
+        r"稿件|报告|综述里|我们的|你写|对比|比较|引用|进度|检索|用量|执行|其他文献",
+        state["question"],
+    ):
+        # 单篇问题只带对应文献的材料。保留工作区身份和历史，避免把整份综述当作原文。
+        context["papers"] = [p for p in context["papers"] if p["id"] == target["paper_id"]]
+        context["report_sections"] = []
+        context["progress"] = {"stage": context["progress"]["stage"]}
+        context["coverage"]["provided_report_sections"] = 0
+    return {"context": context}
 
 
 def response_mode(state: ChatState) -> str:
@@ -99,26 +111,73 @@ def validate_answer(result: ChatAnswer, context: dict) -> None:
         current = terms(result.answer)
         if len(current) >= 45 and len(current & previous) > 0.75 * len(current):
             raise ValueError("上轮已有相同点评，直接给出替换段落，省略重复的概述与诊断。")
-    ids = {e["id"] for e in context["evidence"] + context["passages"]}
-    if not set(result.evidence_ids) <= ids:
-        raise ValueError("回复只能引用本轮提供的 evidence 或 passages 编号，不能使用其他版本的引用")
-    if result.uses_paper_facts and not result.evidence_ids:
-        raise ValueError("回答包含论文事实，必须提供相应的 evidence_ids")
+    result.check_sources({e["id"] for e in context["evidence"] + context["passages"]})
     if re.search(
         r"(?<![A-Za-z0-9])(?:E-[a-zA-Z0-9-]+|B-[a-zA-Z0-9]+-[a-zA-Z0-9-]+)", result.answer
     ):
         raise ValueError("正文不得显示内部编号，请使用论文名称并将引用单独填入 evidence_ids")
 
 
+def paper_digest(state: ChatState) -> ChatAnswer | None:
+    """概览类问题遇到格式故障时，直接呈现指定论文已经复核过的要点。"""
+    context = state["context"]
+    target = context.get("target", {})
+    if target.get("kind") != "paper" or not re.search(
+        r"看看|看一下|讲讲|讲一下|介绍|概述|总结|读一下|主要讲|读读", state["question"]
+    ):
+        return None
+    pid = target["paper_id"]
+    task_state = state["task"]["state"]
+    if pid not in task_state.get("audited_papers", []):
+        return None
+    reading = task_state["readings"].get(pid, {})
+    if reading.get("level") != "fulltext" or not reading.get("pdf_sha256"):
+        return None
+    blocks = {b["id"]: b for b in reading.get("blocks", [])}
+    selected = {}
+    for e in context["evidence"]:
+        block = blocks.get(e.get("block_id"))
+        if (
+            e.get("paper_id") != pid
+            or not block
+            or not e.get("page")
+            or block.get("page") != e["page"]
+            or not e.get("quote", "").strip()
+            or e["quote"] not in block["text"]
+            or not e.get("dimension")
+            or not e.get("claim", "").strip()
+        ):
+            continue
+        selected.setdefault(e["dimension"], e)
+    if not selected:
+        return None
+    order = ["研究问题", "方法", "数据集", "实验结果", "局限"]
+    items = [selected[key] for key in dict.fromkeys(order + list(selected)) if key in selected][:5]
+    lines = [f"《{target['label']}》的已核验要点"]
+    lines.extend(f"- **{e['dimension']}**　{e['claim']}（第 {e['page']} 页）" for e in items)
+    return ChatAnswer(
+        answer=lines[0] + "\n\n" + "\n".join(lines[1:]),
+        uses_paper_facts=True,
+        evidence_ids=[e["id"] for e in items],
+    )
+
+
 async def respond(state: ChatState, runtime: Runtime[ModelClient]) -> dict:
     context = state["context"]
-    result = await runtime.context.json(
-        "chat",
-        chat_instruction(context),
-        context,
-        ChatAnswer,
-        validator=lambda result: validate_answer(result, context),
-    )
+    try:
+        result = await runtime.context.json(
+            "chat",
+            chat_instruction(context),
+            context,
+            ChatAnswer,
+            validator=lambda result: validate_answer(result, context),
+        )
+    except ChatFormatError:
+        result = paper_digest(state)
+        if result is None:
+            raise
+        validate_answer(result, context)
+        return {"answer": result, "extractive": True}
     return {"answer": result}
 
 
@@ -177,10 +236,8 @@ def lookup(state: ChatState) -> dict:
 
 
 def ground(state: ChatState) -> dict:
-    """最终检查引用，并保存当时的题名、原文快照和定位，供历史回复回查。"""
+    """从本轮材料生成题名、原文和定位快照，供历史回复回查。"""
     result, context = state["answer"], state["context"]
-    if response_mode(state) == "respond":
-        validate_answer(result, context)
     index = {e["id"]: e for e in context["evidence"] + context["passages"]}
     titles = {p["id"]: p["title"] for p in context["papers"]}
     sources = []

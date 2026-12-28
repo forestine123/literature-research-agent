@@ -8,12 +8,21 @@ import httpx
 from pydantic import ValidationError
 
 from .prompts import STAGE_GUIDES
-from .schemas import Provider
+from .runtime_log import log
+from .schemas import ChatAnswer, Provider
 from .streaming import LiveAnswer, read_completion
 
 
 class ModelError(RuntimeError):
     pass
+
+
+class ChatFormatError(ModelError):
+    """未能取得可按本轮来源核对的回答。"""
+
+
+class ReplyInterrupted(ModelError):
+    """已有正文送达客户端，不能用全新回答覆盖。"""
 
 
 class OutputLimitError(ModelError):
@@ -124,8 +133,16 @@ class ModelClient:
         self.live = live
         self._streaming = False
         self._planning = False
+        self._allowed_sources: set[str] | None = None
 
-    async def json(self, stage, instruction, data, schema, validator=None):
+    async def json(self, stage, instruction, data, schema, validator=None, *, publish=True):
+        chat_answer = schema is ChatAnswer
+
+        self._allowed_sources = (
+            {item["id"] for group in ("evidence", "passages") for item in data.get(group, [])}
+            if chat_answer
+            else None
+        )
         configured_stage = (
             "analyse" if stage == "chat" and "chat" not in self.settings.agents else stage
         )
@@ -141,9 +158,13 @@ class ModelClient:
             if not provider.model:
                 last = ModelError(f"{name} 尚未填写模型名")
                 continue
-            self._streaming = self.live is not None and stage == "chat"
+            self._streaming = publish and self.live is not None and stage == "chat"
             self._planning = schema.__name__ == "SearchIntent"
-            for attempt in range(3):
+            # 对话同一节点至多发两次请求，配置备用服务时第二次交给备用服务。
+            attempts = 3
+            if stage == "chat":
+                attempts = 1 if len(names) > 1 else 2
+            for attempt in range(attempts):
                 payload = json.dumps(
                     {
                         "task": instruction + "\n阶段约束：" + STAGE_GUIDES.get(stage, ""),
@@ -186,14 +207,21 @@ class ModelClient:
                     else:
                         meter["unknown_usage_calls"] += 1
                     self.emit("usage", stage, "模型返回；用量已记录", self.usage)
+                    if not isinstance(raw, str):
+                        raise ValueError("请提供完整的回复内容")
                     raw = raw.strip()
                     if raw.startswith("```"):
-                        raw = raw.split("\n", 1)[1].rsplit("```", 1)[0]
+                        raw = raw.partition("\n")[2].rsplit("```", 1)[0]
                     try:
-                        result = schema.model_validate_json(raw)
+                        result = (
+                            schema.model_validate(json.loads(raw, strict=False))
+                            if chat_answer
+                            else schema.model_validate_json(raw)
+                        )
                     except ValidationError as exc:
                         if (
-                            usage
+                            stage != "chat"
+                            and usage
                             and usage[1] >= output_limit
                             and any(e["type"] == "json_invalid" for e in exc.errors())
                         ):
@@ -209,7 +237,7 @@ class ModelClient:
                                 raise OutputLimitError(message) from None
                             correction = "上次回答因超过单次输出上限被截断。请简化推理和回答，仅返回符合要求的精简 JSON。"
                             last = ModelError(message)
-                            if attempt == 2:
+                            if attempt == attempts - 1:
                                 break
                             self.emit(
                                 "retry",
@@ -217,12 +245,15 @@ class ModelClient:
                                 str(last),
                                 {"attempt": attempt + 1, "provider": name},
                             )
-                            if self.live:
-                                self.live.update("", "正在重试")
                             continue
                         raise
                     if validator:
                         validator(result)
+                    if publish and self.live and stage == "chat" and hasattr(result, "answer"):
+                        if self.live.text and not result.answer.startswith(self.live.text.rstrip()):
+                            raise ReplyInterrupted("回复内容发生变化，已保留收到的部分。")
+                        if not self._planning or result.action in ("chat", "edit"):
+                            self.live.update(result.answer)
                     return result
                 except (httpx.InvalidURL, UnicodeError):
                     raise ModelError("请检查模型服务地址和密钥格式") from None
@@ -241,15 +272,37 @@ class ModelClient:
                         ensure_ascii=False,
                     )
                     last = ModelError("模型结构化字段校验失败，下一次请求将附带字段修正要求")
+                    if chat_answer:
+                        # 只记已知字段和错误类型，杜绝原始响应、问题及凭据写入日志。
+                        fields = [
+                            (
+                                str(e["loc"][0])
+                                if e["loc"] and e["loc"][0] in ChatAnswer.model_fields
+                                else "response",
+                                e["type"],
+                            )
+                            for e in exc.errors()[:6]
+                        ]
+                        log.warning("对话回复字段异常 %s", fields)
+                        last = ChatFormatError("这次回答格式不完整，请重新提问。")
+                    elif stage == "chat":
+                        last = ModelError("未能完成这次回复，请重新提问。")
                 except ValueError as exc:
                     correction = "内容约束未通过：" + str(exc)
                     last = ModelError("模型输出未通过内容约束，正在按约束修正")
+                    if chat_answer:
+                        log.warning("对话回复未通过核验 %s", type(exc).__name__)
+                        last = ChatFormatError("未能核实这次回答的内容或引用，请重新提问。")
+                    elif stage == "chat":
+                        last = ModelError("未能完成这次回复，请重新提问。")
                 except (KeyError, IndexError, TypeError):
                     last = ModelError("模型返回格式或字段不合要求，已执行结构化校验")
-                if self.live:
-                    self.live.update("", "正在重试")
-                self.emit("retry", stage, str(last), {"attempt": attempt + 1, "provider": name})
-                if attempt < 2:
+                if self.live and self.live.text:
+                    raise ReplyInterrupted("回复中断，已保留收到的部分，内容尚未完成核验。")
+                if attempt + 1 < attempts:
+                    if self.live:
+                        self.live.update("", "正在准备回复")
+                    self.emit("retry", stage, str(last), {"attempt": attempt + 1, "provider": name})
                     await asyncio.sleep(0.5 * (attempt + 1))
             if len(names) > 1 and name == primary:
                 self.emit("fallback", stage, "主模型失败，尝试已配置的回退模型", {})
@@ -285,7 +338,9 @@ class ModelClient:
                 ) as response:
                     response.raise_for_status()
                     if "application/json" not in response.headers.get("content-type", "").lower():
-                        return await read_completion(response, anthropic, self.live, self._planning)
+                        return await read_completion(
+                            response, anthropic, self.live, self._planning, self._allowed_sources
+                        )
                     # 部分兼容服务忽略 stream，继续按真实的完整响应校验。
                     await response.aread()
                     data = response.json()

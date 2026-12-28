@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <link rel="icon" href="data:,">
-<title>知序 · 文献调研 Agent 源码导览</title>
+<title>知序 · 双 Agent 架构与源码</title>
 <style>
 :root{--ink:#152c37;--green:#006d61;--line:#d7e3df;--amber:#9e5211;--paper:#f4f7f5;--mono:Consolas,"Microsoft YaHei",monospace}
 *{box-sizing:border-box}
@@ -65,15 +65,23 @@ main{padding-top:14px}header{gap:5px}.track{display:flex;gap:5px;flex-wrap:wrap}
 nav button,.switch button{font-size:13px;padding:6px 8px}
 .boxhead{padding:8px}.boxhead select{width:100%}pre{font-size:13px;padding:10px}
 }
+[hidden]{display:none!important}
+#map{padding:10px 18px 20px}
+.route-row{width:100%;display:grid;grid-template-columns:minmax(110px,1fr) minmax(0,2.8fr);gap:2px 16px;align-items:center;text-align:left;padding:14px 12px;color:#f2f7f6;border:none;border-radius:0;border-bottom:1px solid #36505a;background:transparent}
+.route-row:hover{background:#1e3d47}
+.route-row strong{font-size:16px}.route-row code{font:14px var(--mono);color:#a0edd1;grid-row:2;white-space:normal}
+.route-row small{color:#a0c6cb;font-size:13px}
+.route-row span{font-size:14px}
+@media(max-width:640px){#map{padding:6px}.route-row{grid-template-columns:1fr;gap:5px}.route-row code{grid-row:auto}}
 </style>
 </head>
 <body>
 <main>
-<header><h1><span class="mark">知序</span>文献调研 Agent 源码导览</h1>
-<div class="badge">五阶段工作流</div></header>
+<header><h1><span class="mark">知序</span>双 Agent 架构与源码</h1>
+<div class="badge" id="summary"></div></header>
 <nav>
-<button data-key="graph">图与状态</button><button data-key="planning">选题与项目</button><button data-key="tools">工具与模型</button><button data-key="conversation">对话与记忆</button>
-<button data-key="proof">证据回查</button><span class="muted">选择节点查看源码与本轮产物 · ← → 切换</span>
+<button data-key="graph">主调研 Agent</button><button data-key="planning">协作 Agent · 选题</button><button data-key="conversation">协作 Agent · 研究对话</button><button data-key="tools">工具与模型</button>
+<button data-key="proof">证据回查</button><span class="muted">← → 切换讲解步骤</span>
 </nav>
 <div class="track" id="track" aria-label="LangGraph 五个节点"></div>
 <div class="grid">
@@ -85,32 +93,88 @@ nav button,.switch button{font-size:13px;padding:6px 8px}
 </aside>
 <section class="viewer" aria-label="代码和运行结果">
 <div class="boxhead">
-<div class="switch"><button data-view="code">源码</button><button data-view="data">本轮产物</button><button data-view="log">执行记录</button></div>
+<div class="switch"><button data-view="map">节点图</button><button data-view="code">源码</button><button data-view="data">本轮产物</button><button data-view="log">执行记录</button></div>
 <select id="symbol" aria-label="选择源码"></select>
 </div>
-<div id="path"></div><pre id="body" tabindex="0"></pre>
+<div id="path"></div><div id="map" hidden></div><pre id="body" tabindex="0"></pre>
 </section>
 </div>
-<footer>当前流程按五个阶段顺序执行。旧任务的实际事件顺序可能不同。讲解页读取已完成的调研记录，源码取自当前项目。</footer>
+
 </main>
 <script>
 const run = RUN_DATA_PLACEHOLDER;
 const $ = id => document.getElementById(id);
 const s = run.state, proof = run.proof;
 const pages = {
- planning:["选题与项目","右侧助手怎样修改左侧草稿？","选题图先识别聊天、改表单、拟题或讨论等意图。日常聊天可直接作答。选题需要材料时再调用已配置的搜索服务。","输入","当前草稿、候选、附件清单、历史摘要和近期对话。","写入范围","只应用用户要求更改的字段。编辑时提示非法年份或篇数，启动时由服务器再校验。选题网页与正文证据分开保存。","打开 projects_router 看空白复用和回收站，切换到 Store.create 看草稿如何原地转为调研版本。",{compiled_graph:run.planning_graph}],
- conversation:["对话与记忆","刷新之后如何接着聊？","对话图读取当前版本，区分自己写的章节和外部文献，再检索原文并核对引用。回复任务与浏览器连接分开运行。","输出","LiveAnswer 只传回答正文。流结束后保存完整结果。草稿页刷新可接回未写入的回复。","上下文","prepare_memory 压缩已有完整轮次，摘要与近期原话一起交给模型。原文保留在 SQLite，摘要不能作为证据。","源码可切换查看对话图、增量压缩、流式协议和回复恢复。这里只展示图结构，不展示私人聊天。",{compiled_graph:run.conversation_graph}],
- graph:["图与状态","一张图如何驱动五个阶段？","Engine 负责一次任务。build_graph 把五个函数注册到同一张图。每步接收上一节点的产物，运行时再注入模型、工具与存储回调。","图内状态","GraphState 保存论文、证据、章节及进度。检查点只保存可序列化的数据。","阶段校验","validate_stage 检查本步产物，保存阶段完成记录后才能进入下一步。恢复时检查已完成的阶段，只继续未完成的工作。","阶段记录  "+(run.sequence.join(" → ")||"此版本没有阶段事件")+"。查看右侧 stage_node 可见跳过已完成阶段的逻辑。",{edges:run.edges,done:s.done,round:s.round,next_queries:s.next_queries}],
+ planning:["选题与项目","右侧助手怎样修改左侧草稿？","草稿页默认围绕选题。助手根据意愿查找资料，提出几个题目并通过追问收窄方向。用户明确授权后才填写草稿。","输入","当前草稿、候选、附件清单、历史摘要和近期对话。","写入范围","只应用用户要求更改的字段。编辑时提示非法年份或篇数，启动时由服务器再校验。选题网页与正文证据分开保存。","打开 projects_router 看空白复用和回收站，切换到 Store.create 看草稿如何原地转为调研版本。",run.routes.planning],
+ conversation:["对话与记忆","刷新之后如何接着聊？","对话图读取当前版本，区分自己写的章节和外部文献，再检索原文并核对引用。回复任务与浏览器连接分开运行。","输出","SourcePreview 检查文献来源，LiveAnswer 只追加正文。研究对话中断时保留已收到的片段，不计入后续记忆。","上下文","prepare_memory 压缩已有完整轮次，摘要与近期原话一起交给模型。原文保留在 SQLite，摘要不能作为证据。","源码可切换查看对话图、增量压缩、流式协议和回复恢复。这里只展示图结构，不展示私人聊天。",run.routes.conversation],
+ graph:["主调研 Agent","两个 Agent 如何分工？","右侧协作 Agent 在启动前把对话转成选题草稿。用户点击开始调研后，Engine 启动五阶段主图。研究对话图读取同一版本的稿件和文献，用户可以随时追问。","图内状态","GraphState 保存论文、证据、章节及进度。检查点只保存可序列化的数据。","阶段校验","validate_stage 检查本步产物，保存阶段完成记录后才能进入下一步。恢复时检查已完成的阶段，只继续未完成的工作。","阶段记录  "+(run.sequence.join(" → ")||"此版本没有阶段事件")+"。查看右侧 stage_node 可见跳过已完成阶段的逻辑。",{edges:run.edges,done:s.done,round:s.round,next_queries:s.next_queries}],
  search:["规划与检索","哪些文献进入候选集？","已有计划优先复用。调用模型制定计划，再并发检索不同来源。可按需同时读取指定 PDF。年份只筛选在线结果，在线篇数与附件合计最多 15 篇。","输入","Request 中的主题、关注点、来源、年份和数量限制。候选不足时才使用备用检索词。","写入状态","plan、papers、diagnostics、round。按 DOI 或规范化标题合并同一论文，候补论文留给阅读节点。","本轮使用 "+s.papers.length+" 篇文献。第一个查询词为“"+s.plan.queries[0]+"”。",{plan:s.plan,papers:s.papers,diagnostics:s.diagnostics}],
  read:["阅读与提取","如何把一句原文变成证据？","筛选摘要后解析 PDF，按物理页分块并建索引。过长时优先选取方法、结果、结论和高相关原文块。抽取后必须在指定块中找到引文，才为它分配证据编号。","输入","screenings 保存相关性判断，readings 保存完整处理过的文献，恢复时复用二者。","写入状态","readings 保留块与覆盖范围，evidence 保存结论、原文、论文 ID、块 ID 和可用页码。","本轮用 "+s.vector_mode+" 建索引，得到 "+s.evidence.length+" 条证据。阅读覆盖按论文单独记录。",{readings:s.readings,evidence:s.evidence}],
  analyse:["多文献分析","能直接比较不同论文的结果吗？","先复核各篇的引文，再围绕子主题和全局问题综合。模型须区分不同数据集和实验设置，程序校验每条结论引用的证据是否存在。","输入","已核对原文的 evidence、论文元数据和计划中的 subtopics。","写入状态","audited_papers、analysis。记录材料缺口，综合结论须引用已复核证据。","本次综合分析记录了 "+s.analysis.claims.length+" 条结论。",{analysis:s.analysis,audited_papers:s.audited_papers,next_queries:s.next_queries}],
  outline:["组织大纲","每一章可以引用哪些证据？","根据全局分析安排章节。每章保存标题和允许引用的证据编号。程序核对全部编号，发现未知证据就要求模型修正。","输入","topic、analysis、evidence。","写入状态","outline.sections 中每一项都是 SectionPlan，写作节点据此截取本章材料。","本轮使用 "+s.outline.sections.length+" 个章节。首章引用 "+s.outline.sections[0].evidence_ids.join("、")+"。",s.outline],
  write:["写作与审查","审查不通过时如何处理？","每节初稿最多修订两次，仍不受支持的段落会被删除。全节被驳回时只保留本章已复核的原文摘录，无可靠材料时停止。","输入","章节证据白名单和全局阅读覆盖。摘要、引言与结论另做审查。","写入状态","每写完一节就保存 sections。最终由 render_report 生成 Markdown，Engine 归档报告。","本轮生成 "+s.sections.length+" 节正文。model_reviewed 标记章节审查状态。",{sections:s.sections,report:s.report}],
- tools:["工具与模型","工具由谁调用？","节点按代码分支调用 ResearchTools。每次调用用同一个 call_id 关联开始和结束事件。模型请求由 ModelClient 单独管理预算、校验和重试。","工具调用","学术检索、论文获取与 PDF 解析、文献片段索引、相关片段检索。","其他组件","SQLite 保存进度，Chroma 保存向量。Pydantic 检查输出结构，证据规则校验原文和引用范围。","模型用量来自本轮状态。展开执行记录可查阅已保存的事件。",{vector_mode:s.vector_mode,usage:s.usage,events:run.events.filter(e=>e.message.includes("索引"))}],
- proof:["证据回查","正文第一段的依据在哪里？","从段落的 evidence_ids 找到证据，再按 paper_id 与 block_id 定位材料。讲解脚本实际验证了保存的 quote 出现在对应原文中。","引用链",proof.evidence.id+" → "+proof.evidence.paper_id+" → "+proof.block.id,"原文",proof.block.text,"定位通过只说明原文存在。结论是否符合语境，还需要人工核验。",proof]
+ tools:["工具与模型","工具由谁调用？","节点按代码分支调用 ResearchTools。每次调用用同一个 call_id 关联开始和结束事件。模型请求由 ModelClient 按阶段计量、校验并重试。","工具调用","学术检索、可选的联网检索论文、论文获取与 PDF 解析、文献片段索引、相关片段检索。","其他组件","SQLite 保存进度，Chroma 保存向量。Pydantic 检查输出结构，证据规则校验原文和引用范围。","模型用量来自本轮状态。展开执行记录可查阅已保存的事件。",{vector_mode:s.vector_mode,usage:s.usage,events:run.events.filter(e=>e.message.includes("索引"))}],
+ proof:["证据回查","正文第一段的依据在哪里？","从段落的 evidence_ids 找到证据，再按 paper_id 与 block_id 定位材料。讲解脚本实际验证了保存的 quote 出现在对应原文中。","引用链","证据 "+proof.number+" · 第 "+proof.evidence.page+" 页 · "+proof.evidence.id+" → "+proof.evidence.paper_id+" → "+proof.block.id,"原文摘录",proof.evidence.quote,"定位通过只说明原文存在。结论是否符合语境，还需要人工核验。",proof]
 };
 
 const order = ["graph","planning",...run.stages,"tools","conversation","proof"];
+$("summary").textContent=s.papers.length+" 篇文献 · "+s.evidence.length+" 条证据 · "+s.sections.length+" 节正文";
+const diagrams={
+  graph:[
+    ["search","提出检索词并获取候选，按年份过滤和去重"],
+    ["read","下载、核验并提取可定位引文"],
+    ["analyse","逐篇复核，再形成带引用的结论"],
+    ["outline","为每个章节分配可用证据"],
+    ["write","逐节写作和审查，生成统一稿件"],
+  ],
+  planning:[
+    ["plan_query","识别意图","确认当前研究方向、已保存候选与本轮授权"],
+    ["find_web","查找资料","按来源并发查找题录与网页，去重后提供给选题模型"],
+    ["propose","讨论选题","给出题目、关注点、理由及对应的资料链接"],
+    ["apply_changes","应用修改","只写入用户授意的字段，明确选第几个时原样采用"],
+  ],
+  conversation:[
+    ["prepare","确定对象","确定当前版本、阅读位置和提问范围"],
+    ["find_material","选择材料","按问题调取稿件、证据、原文或执行记录"],
+    ["respond","生成回答","模型结合本轮材料作答，事实需要引用"],
+    ["lookup","直接查阅","只读检索路径，返回匹配材料"],
+    ["ground","绑定引用","按本轮编号保存文献题名、页码和原句"],
+  ],
+};
+function showMap(){
+  const box=$("map");
+  box.replaceChildren();
+  const edges=run.routes[key];
+  const title=(id)=>id==="__end__"?"结束":key==="graph"?pages[id][0]:diagrams[key].find(n=>n[0]===id)?.[1]||id;
+  for(const [id,a,b] of diagrams[key]){
+    const button=document.createElement("button");
+    button.className="route-row";
+    const name=document.createElement("strong"),code=document.createElement("code"),explanation=document.createElement("span"),route=document.createElement("small");
+    name.textContent=title(id);
+    code.textContent=id;
+    if(key==="graph"){
+      const events=run.events.filter(e=>e.stage===id);
+      const starts=events.filter(e=>e.kind==="stage");
+      const finish=events.find(e=>e.kind==="checkpoint"&&e.message==="阶段完成");
+      const calls=s.usage?.[id]?.calls;
+      if(starts.length===1&&finish){
+        const seconds=(Date.parse(finish.at)-Date.parse(starts[0].at))/1000;
+        if(seconds>=0)name.textContent+=" · "+seconds.toFixed(1)+" 秒";
+      }
+      if(Number.isInteger(calls))name.title="模型请求 "+calls+" 次";
+    }
+    explanation.textContent=b||a;
+    const out=edges.filter(e=>e.from===id);
+    route.textContent=(out.some(e=>e.conditional)?"按条件进入  ":"→  ")+out.map(e=>title(e.to)).join(" / ");
+    button.append(name,code,explanation,route);
+    button.onclick=()=>{
+      if(key==="graph")showPage(id);
+      else {$("symbol").value=id;showView("code")}
+    };
+    box.append(button);
+  }
+}
 let key, view;
 for (const [i,name] of run.stages.entries()){
   const b=document.createElement("button");
@@ -130,17 +194,24 @@ function showPage(name){
   const names=Object.keys(run.sources[key==="proof"?"read":key]);
   $("symbol").replaceChildren(...names.map(n=>new Option(n,n)));
   if(key==="proof")$("symbol").value="verified_findings";
-  showView(key==="proof"?"data":"code");
+  showView(diagrams[key]?"map":key==="proof"?"data":"code");
 }
 function showView(name){
   view=name;
   document.querySelectorAll("[data-view]").forEach(b=>b.setAttribute("aria-pressed",b.dataset.view===view));
   const auxiliary=["conversation","planning"].includes(key);
+  $("track").hidden=auxiliary||view==="map";
+  document.querySelector('[data-view="map"]').hidden=!diagrams[key];
   document.querySelector('[data-view="log"]').hidden=auxiliary;
-  document.querySelector('[data-view="data"]').textContent=auxiliary?"图结构":"本轮产物";
+  document.querySelector('[data-view="data"]').textContent=auxiliary?"编译边":"本轮产物";
   $("symbol").hidden=view!=="code";
   const body=$("body");body.replaceChildren();
-  if(view==="code"){
+  body.hidden=view==="map";
+  $("map").hidden=view!=="map";
+  if(view==="map"){
+    $("path").textContent="START → "+run.routes[key].find(e=>e.from==="__start__").to+"   ·   选择节点查看对应源码";
+    showMap();
+  }else if(view==="code"){
     const snippet=run.sources[key==="proof"?"read":key][$("symbol").value];
     $("path").textContent="workbench/"+snippet.path+"  ·  L"+snippet.line;
     snippet.code.trimEnd().split("\n").forEach((text,i)=>{
@@ -155,12 +226,12 @@ function showView(name){
       body.append(line);
     });
   }else if(view==="data"){
-    $("path").textContent=auxiliary?"LangGraph · Mermaid":key==="graph"?"编译图的边与本次运行状态":"任务记录 · "+pages[key][0];
-    body.textContent=auxiliary?pages[key][8].compiled_graph:JSON.stringify(pages[key][8],null,2);
+    $("path").textContent=auxiliary?"LangGraph · 编译结果":key==="graph"?"编译图的边与本次运行状态":"任务记录 · "+pages[key][0];
+    body.textContent=JSON.stringify(pages[key][8],null,2);
   }else{
     const log=run.events.filter(e=>!run.stages.includes(key)||e.stage===key);
     $("path").textContent="SQLite 事件 · "+log.length+" 条";
-    body.textContent=log.map(e=>e.stage.padEnd(9)+"  "+e.message).join("\n");
+    body.textContent=log.map(e=>new Date(e.at).toLocaleTimeString("zh-CN",{hour12:false})+"  "+e.stage.padEnd(9)+"  "+e.message).join("\n");
   }
   body.scrollTop=0;
 }

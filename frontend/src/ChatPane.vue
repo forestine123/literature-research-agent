@@ -45,6 +45,7 @@ type Message = {
     scope?: Scope;
     target?: Scope;
     mode?: string;
+    partial?: boolean;
   };
 };
 const props = defineProps<{
@@ -103,9 +104,9 @@ let streamingId = 0;
 async function followMessage(id: number) {
   if (responseStream || disposed) return;
   const controller = new AbortController();
+  if (streamingId !== id) reset();
   streamingId = id;
   responseStream = controller;
-  reset();
   let completed = false;
   try {
     const r = await fetch(endpoint + "/messages/" + id + "/stream?task_id=" + props.taskId, {
@@ -180,15 +181,21 @@ async function copy(message: Message) {
     error.value = "复制失败，请直接选择文字复制。";
   }
 }
+function visibleMessage(message: Message) {
+  if (
+    message.status === "failed" &&
+    /模型结构化字段校验失败|下一次请求将附带|模型输出未通过内容约束/.test(message.content)
+  )
+    return "上次回复未完成，可直接重新提问。";
+  return message.content;
+}
 function retry(index: number) {
   const user = messages.value
     .slice(0, index)
     .reverse()
     .find((m) => m.role === "user");
   if (user) {
-    const saved = user.context?.scope;
-    scope.value = saved?.kind && !saved.automatic ? saved : null;
-    putInComposer(user.content);
+    void submitMessage(user.content, true, user.context?.scope);
   }
 }
 const endpoint = "/api/sessions/" + props.sessionId;
@@ -226,8 +233,7 @@ async function refresh() {
       await nextTick();
       bottom(firstLoad);
     }
-    if (error.value === "会话读取失败，请刷新重试" || error.value === "Failed to fetch")
-      error.value = "";
+    if (error.value === "会话读取失败，请刷新重试" || error.value === "Failed to fetch") error.value = "";
   } catch (e) {
     if (!disposed && request === sequence) {
       online.value = false;
@@ -253,13 +259,13 @@ async function cancel() {
 function send() {
   void submitMessage(draft.value);
 }
-async function submitMessage(content: string, retryPrevious = false) {
+async function submitMessage(content: string, retryPrevious = false, saved?: Scope) {
   if (!content.trim() || working.value || compressing.value || otherBusy.value) return;
   sending.value = true;
   error.value = "";
   failedMessage.value = "";
   if (!retryPrevious) draft.value = "";
-  const selected = scope.value || props.view;
+  const selected = saved?.kind ? saved : scope.value || props.view;
   try {
     const response = await fetch(endpoint + "/messages?stream=true", {
       method: "POST",
@@ -267,7 +273,11 @@ async function submitMessage(content: string, retryPrevious = false) {
       body: JSON.stringify({
         content,
         task_id: props.taskId,
-        scope: { kind: selected.kind, id: selected.id, automatic: !scope.value },
+        scope: {
+          kind: selected.kind,
+          id: selected.id,
+          automatic: saved?.kind ? !!saved.automatic : !scope.value,
+        },
       }),
     });
     const data = await response.json();
@@ -338,7 +348,13 @@ onUnmounted(() => {
       >
         <div class="message-label">
           <span>{{
-            message.role === "user" ? "你" : message.context?.mode === "lookup" ? "本地摘录" : "知序"
+            message.role === "user"
+              ? "你"
+              : message.context?.mode === "lookup"
+                ? "本地摘录"
+                : message.context?.mode === "digest"
+                  ? "原文要点"
+                  : "知序"
           }}</span>
           <MessageTime
             v-if="message.role === 'assistant'"
@@ -357,7 +373,12 @@ onUnmounted(() => {
           <MarkdownReply v-if="partial && message.id === streamingId" :content="partial" streaming />
           <div v-else class="chat-thinking"><LoaderCircle class="spin" :size="16" />{{ phase }}…</div>
         </template>
-        <MarkdownReply v-else-if="message.role === 'assistant'" :content="message.content" />
+        <template v-else-if="message.role === 'assistant'">
+          <MarkdownReply :content="visibleMessage(message)" />
+          <small v-if="message.context?.partial">{{
+            message.status === "cancelled" ? "已停止生成。" : "回复中断，以上片段尚未完成核验。"
+          }}</small>
+        </template>
         <template v-else
           ><p>{{ message.content }}</p>
           <MessageTime :created="message.created"
@@ -369,7 +390,7 @@ onUnmounted(() => {
           "
           class="chat-sources"
         >
-          <summary>选题记录与网页来源</summary>
+          <summary>选题记录与资料</summary>
           <div v-for="item in message.context.suggestions" :key="item.title" class="source-card">
             <strong>{{ item.title }}</strong>
             <p>{{ item.focus }}</p>
@@ -396,7 +417,13 @@ onUnmounted(() => {
               <blockquote>{{ source.quote }}</blockquote>
               <button
                 class="plain"
-                @click="emit('cite', { id: source.id, taskId: message.task_id, source })"
+                @click="
+                  emit('cite', {
+                    id: source.id,
+                    taskId: message.task_id,
+                    source,
+                  })
+                "
               >
                 定位原文 <ArrowUpRight :size="14" />
               </button>
@@ -431,7 +458,14 @@ onUnmounted(() => {
           >
             <Copy :size="13" />{{ copied === message.id ? "已复制" : "复制" }}
           </button>
-          <button v-else class="plain" @click="retry(index)">重新提问</button>
+          <button
+            v-else
+            class="plain"
+            :disabled="working || compressing || otherBusy"
+            @click="retry(index)"
+          >
+            重新提问
+          </button>
         </div>
       </article>
     </div>

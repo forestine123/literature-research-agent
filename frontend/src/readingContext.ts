@@ -1,5 +1,11 @@
 import { computed, ref, watch, type Ref } from "vue";
 
+// 与报告、证据索引和导出使用同一顺序，内部 ID 只用于跳转。
+export function evidenceLabel(items: { id: string }[] | undefined, id: string) {
+  const index = items?.findIndex((item) => item.id === id) ?? -1;
+  return index >= 0 ? "证据 " + (index + 1) : "查看依据";
+}
+
 export type Scope = {
   kind: "report" | "section" | "paper" | "block" | "evidence" | "library" | "index" | "process";
   id: string;

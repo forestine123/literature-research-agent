@@ -52,7 +52,7 @@ def test_unfinished_years_do_not_block_chat_or_assistant_repair(tmp_path, monkey
     app.state.store.save_settings(settings)
     fixed = {"year_from": YEAR - 2, "year_to": YEAR}
     replies = [
-        {"action": "chat", "answer": "可以继续聊天。"},
+        {"action": "clarify", "answer": "想研究哪个领域？"},
         {"action": "edit", "changes": {"topic": "新题目"}},
         {"action": "edit", "changes": fixed},
     ]

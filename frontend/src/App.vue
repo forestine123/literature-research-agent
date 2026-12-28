@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch, nextTick, toRefs, reactive } from "vue";
-import { useReadingContext, type Scope } from "./readingContext";
+import { evidenceLabel, useReadingContext, type Scope } from "./readingContext";
 import Connections from "./Connections.vue";
 import ProjectList from "./ProjectList.vue";
 import { useProjects, type Project, type ProjectData, type DraftDialogue } from "./useProjects";
@@ -106,6 +106,7 @@ const vectorQuery = ref(""),
 let stream: EventSource | null = null;
 const connection = ref("connecting");
 let selectionSequence = 0;
+let refreshSequence = 0;
 let fallbackTimer: ReturnType<typeof setInterval>;
 let polling = false;
 const stages = [
@@ -639,8 +640,12 @@ function restoreProject(item: Project) {
 }
 
 async function refreshTask(id: string) {
+  const selection = selectionSequence;
+  const refresh = ++refreshSequence;
   const value = await api("/tasks/" + id);
-  if (current.value?.id === id) current.value = value;
+  if (selection !== selectionSequence || refresh !== refreshSequence || current.value?.id !== id) return;
+  if (value.updated < current.value.updated) return;
+  current.value = value;
 }
 async function selectTask(id: string) {
   await prepareNavigation();
@@ -666,11 +671,12 @@ async function selectTask(id: string) {
   cancelUploads();
   attach(null);
   parentSession.value = "";
+  const previousTab = current.value?.id === id ? tab.value : null;
   current.value = selected;
   conversation.value = session;
   sessionTitle.value = conversation.value!.title;
   events.value = [];
-  tab.value = "report";
+  tab.value = previousTab || (working.value && !selected.state.report ? "process" : "report");
   selectedEvidence.value = "";
   selectedText.value = "";
   vectorQuery.value = "";
@@ -679,31 +685,63 @@ async function selectTask(id: string) {
   setRoute("task/" + id);
   const taskStream = new EventSource("/api/tasks/" + id + "/events");
   stream = taskStream;
+  const active = () => stream === taskStream && current.value?.id === id && sequence === selectionSequence;
+  let cursor = 0;
+  let scheduled: ReturnType<typeof setTimeout> | undefined;
+  let refreshing = false;
+  let pending = false;
+  // 已保存的历史事件只填时间线。合并同一批检查点，避免并发拉取整份全文。
+  function requestUpdate() {
+    pending = true;
+    if (refreshing || scheduled) return;
+    scheduled = setTimeout(async () => {
+      scheduled = undefined;
+      if (!active()) return;
+      refreshing = true;
+      pending = false;
+      try {
+        await refreshTask(id);
+      } catch {
+        if (active()) connection.value = "reconnecting";
+      } finally {
+        refreshing = false;
+        if (pending && active()) requestUpdate();
+      }
+    }, 80);
+  }
   taskStream.onopen = () => {
-    if (current.value?.id === id) connection.value = "connected";
+    if (active()) connection.value = "connected";
   };
   taskStream.addEventListener("progress", (e) => {
-    if (current.value?.id !== id) return;
+    if (!active()) return;
     const item = JSON.parse((e as MessageEvent).data);
-    if (!events.value.some((x) => x.id === item.id)) events.value.push(item);
-    if (item.kind === "usage" && current.value?.id === id) current.value.state.usage = item.detail;
-    if (["checkpoint", "stage"].includes(item.kind)) refreshTask(id).catch(() => {});
+    if (item.id <= cursor) return;
+    cursor = item.id;
+    events.value.push(item);
+    if (item.at <= selected.updated) return;
+    if (item.kind === "usage") current.value!.state.usage = item.detail;
+    if (["checkpoint", "stage"].includes(item.kind)) requestUpdate();
   });
-  taskStream.addEventListener("done", () => {
+  taskStream.addEventListener("done", (e) => {
     taskStream.close();
-    if (current.value?.id !== id) return;
+    clearTimeout(scheduled);
+    pending = false;
+    if (!active()) return;
     connection.value = "complete";
-    refreshTask(id).catch(() => {});
+    const { status } = JSON.parse((e as MessageEvent).data);
+    if (selected.status === status && selected.updated === current.value!.updated) return;
+    refreshTask(id).catch(() => {
+      if (active()) connection.value = "reconnecting";
+    });
     refreshList().catch(() => {});
     api("/sessions/" + current.value!.session_id + "?include_messages=false")
       .then((value) => {
-        if (current.value?.id === id) conversation.value = value;
+        if (active()) conversation.value = value;
       })
       .catch(() => {});
   });
   taskStream.onerror = () => {
-    if (current.value?.id !== id) return;
-    connection.value = "reconnecting";
+    if (active()) connection.value = "reconnecting";
   };
 }
 function resetWorkspace() {
@@ -1124,6 +1162,7 @@ onUnmounted(() => {
             ><Pencil :size="14" />
           </button>
           <select
+            v-if="conversation.tasks.length > 1"
             aria-label="调研版本"
             class="version-picker"
             :value="current.id"
@@ -1259,16 +1298,12 @@ onUnmounted(() => {
                   </button>
                 </div>
               </div>
-              <div class="options">
+              <div v-if="sources.length" class="options">
                 <ResearchPeriod
-                  v-if="sources.length"
                   :last-year="localYear"
                   v-model:start="yearFrom"
                   v-model:end="yearTo"
                 />
-                <p class="pdf-mode" v-else-if="selectedIds.length" role="status">
-                  <FileText :size="16" />仅分析所选 PDF，跳过在线检索
-                </p>
                 <button
                   class="plain advanced-toggle"
                   type="button"
@@ -1278,8 +1313,7 @@ onUnmounted(() => {
                   <SlidersHorizontal :size="15" />高级选项<ChevronDown :size="15" />
                 </button>
                 <div v-if="showAdvanced" class="advanced settings-grid">
-                  <label v-if="sources.length"
-                    >排除词<input v-model="exclude" placeholder="用逗号分隔"
+                  <label>排除词<input v-model="exclude" placeholder="用逗号分隔"
                   /></label>
                   <label class="check-label"
                     ><input type="checkbox" v-model="required" />缺少全文时暂停调研</label
@@ -1385,7 +1419,7 @@ onUnmounted(() => {
                 <RotateCcw :size="14" />恢复执行
               </button>
               <details
-                v-if="state.report || current.status === 'completed'"
+                v-if="current.status === 'completed' && state.report"
                 class="export"
                 @keydown.esc="($event.currentTarget as HTMLDetailsElement).open = false"
                 @focusout="closeMenu"
@@ -1416,13 +1450,16 @@ onUnmounted(() => {
             </div>
           </div>
           <RunStatus
-            v-if="working || current.status === 'paused' || current.status === 'cancelled'"
+            v-if="(working && (tab !== 'process' || connection === 'reconnecting')) || current.status === 'paused' || current.status === 'cancelled'"
             :task="current"
             :events="events"
             :connection="connection"
+            :show-details="tab !== 'process'"
             @details="tab = 'process'"
           />
-          <div v-if="current.error && current.status !== 'paused'" class="task-error" role="alert">{{ current.error }}</div>
+          <div v-if="current.error && !['paused', 'cancelled'].includes(current.status)" class="task-error" role="alert">
+            {{ current.error }}
+          </div>
           <div
             class="content-panel"
             :key="current.id + tab"
@@ -1453,7 +1490,6 @@ onUnmounted(() => {
                     </option>
                   </select>
                 </div>
-                <p v-if="current.request.focus" class="research-focus">{{ current.request.focus }}</p>
               </header>
               <template v-if="tab === 'report'"
                 ><article
@@ -1470,12 +1506,12 @@ onUnmounted(() => {
                     <p v-for="p in section.paragraphs">
                       {{ p.text }}
                       <button class="citation" v-for="id in p.evidence_ids" @click="viewEvidence(id)">
-                        {{ id }}
+                        {{ evidenceLabel(state.evidence, id) }}
                       </button>
                     </p>
                   </div>
                 </div>
-                <div v-else class="empty-panel">
+                <div v-else-if="!state.outline?.sections?.length" class="empty-panel">
                   <div class="empty-icon"><FileText :size="32" /></div>
                   <h3>{{ working ? "正在为报告准备证据" : "报告尚未生成" }}</h3>
                   <button class="text-button" @click="tab = 'process'">
@@ -1503,8 +1539,9 @@ onUnmounted(() => {
                   <span class="paper-number">{{ String(Number(i) + 1).padStart(2, "0") }}</span>
                   <div>
                     <div class="paper-tags">
-                      <span>{{ paper.year || "年份未知" }}</span
-                      ><span v-for="source in paper.sources">{{ source }}</span
+                      <span v-if="paper.year">{{ paper.year }}</span
+                      ><span v-if="paper.local_file">上传 PDF</span
+                      ><span v-for="source in paper.sources" :key="source">{{ source }}</span
                       ><span v-if="paper.web_discovered">联网检索</span
                       ><span class="level">{{
                         state.readings?.[paper.id]?.warnings?.includes("摘要筛选不相关")
@@ -1521,12 +1558,10 @@ onUnmounted(() => {
                         >{{ paper.title }} <ExternalLink :size="13" /></a
                       ><span v-else>{{ paper.title }}</span>
                     </h3>
-                    <p class="authors">
-                      {{ paper.authors?.join(" · ") || "作者信息未提供" }}
+                    <p v-if="paper.authors?.length" class="authors">
+                      {{ paper.authors.join(" · ") }}
                     </p>
-                    <p class="abstract">
-                      {{ paper.abstract || "本地论文：请查看提取的证据与页码。" }}
-                    </p>
+                    <p v-if="paper.abstract" class="abstract">{{ paper.abstract }}</p>
                     <div class="paper-meta">
                       <a
                         v-if="state.readings?.[paper.id]?.level === 'fulltext'"
@@ -1545,7 +1580,6 @@ onUnmounted(() => {
                       <button class="text-button" @click="chat?.focusOn('paper', paper.id, paper.title)">
                         问这篇论文
                       </button>
-                      <span>相关度 {{ paper.score }}</span>
                     </div>
                   </div>
                 </div>
@@ -1636,9 +1670,6 @@ onUnmounted(() => {
                 </p></template
               >
               <template v-if="tab === 'process'">
-                <div v-if="totals.calls" class="usage-total">
-                  {{ totals.calls }} 次调用 · {{ totals.tokens.toLocaleString() }} tokens
-                </div>
                 <ExecutionTrace :task="current" :events="events" @navigate="navigateArtifact" />
                 <details
                   v-if="runWarnings.length || readingCoverage.length || state.diagnostics?.length"
@@ -1661,7 +1692,9 @@ onUnmounted(() => {
                   </ul>
                 </details>
                 <details class="raw-events">
-                  <summary>完整运行记录 · {{ events.length }} 条事件</summary>
+                  <summary>
+                    完整运行记录<span v-if="totals.calls"> · {{ totals.calls }} 次调用 · {{ totals.tokens.toLocaleString() }} tokens</span>
+                  </summary>
                   <div v-if="state.plan" class="plan-box">
                     <b>检索计划</b>
                     <p v-for="query in state.plan.queries">{{ query }}</p>

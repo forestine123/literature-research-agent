@@ -9,26 +9,48 @@ from pathlib import Path
 
 from litresearch.workbench.agent import evidence, graph, report, state, tools
 from litresearch.workbench.agent.nodes.material import evidence_window
-from litresearch.workbench.chat.graph import build_chat_graph
+from litresearch.workbench.chat.context import discussion_target, numbered_evidence
+from litresearch.workbench.chat.graph import (
+    ChatState,
+    build_chat_graph,
+    find_material,
+    ground,
+    lookup,
+    paper_digest,
+    prepare,
+    respond,
+    response_mode,
+    validate_answer,
+)
 from litresearch.workbench.chat.memory import prepare_memory
+from litresearch.workbench.chat.retrieval import retrieve
 from litresearch.workbench.chat.topic_form import resolve_changes
+from litresearch.workbench.chat.topic_goal import (
+    direct_choice,
+    selection_context,
+    write_permissions,
+)
+from litresearch.workbench.chat.topic_sources import collect_sources
 from litresearch.workbench.chat.topics import (
+    TopicState,
     apply_changes,
     build_topic_graph,
     find_web,
+    next_step,
     plan_query,
     propose,
 )
 from litresearch.workbench.conversation import reply
 from litresearch.workbench.discussions import discussion_router
 from litresearch.workbench.engine import Engine
+from litresearch.workbench.manuscript import publication_state
 from litresearch.workbench.model import ModelClient
 from litresearch.workbench.projects import projects_router
 from litresearch.workbench.reading import parse_pdf, stream_pdf
 from litresearch.workbench.schemas import STAGES
 from litresearch.workbench.sources import ScholarSearch, select
 from litresearch.workbench.store import Store
-from litresearch.workbench.streaming import LiveAnswer, read_completion
+from litresearch.workbench.streaming import LiveAnswer, SourcePreview, read_completion
 
 ROOT = Path(__file__).resolve().parents[1]
 OUTPUT = ROOT / "outputs" / "agent-walkthrough"
@@ -59,16 +81,35 @@ def examples() -> dict:
         ],
         "planning": [
             build_topic_graph,
+            TopicState,
+            next_step,
             plan_query,
             find_web,
             propose,
             apply_changes,
             resolve_changes,
+            selection_context,
+            write_permissions,
+            direct_choice,
+            collect_sources,
             projects_router,
             Store.create,
         ],
         "conversation": [
             build_chat_graph,
+            ChatState,
+            prepare,
+            find_material,
+            response_mode,
+            respond,
+            lookup,
+            ground,
+            validate_answer,
+            paper_digest,
+            SourcePreview,
+            discussion_target,
+            numbered_evidence,
+            retrieve,
             reply,
             prepare_memory,
             discussion_router,
@@ -113,8 +154,12 @@ def load_run(task_id: str | None) -> tuple:
     with sqlite3.connect(database.as_uri() + "?mode=ro", uri=True) as db:
         row = db.execute(
             """
-            SELECT id,state FROM tasks t
+            SELECT id,state,topic FROM tasks t
             WHERE status='completed' AND json_extract(request,'$.mode')='live'
+            AND NOT EXISTS (
+              SELECT 1 FROM task_sessions ts
+              JOIN project_trash pt ON pt.id=ts.session_id WHERE ts.task_id=t.id
+            )
             AND (? IS NULL OR t.id=?)
             ORDER BY (SELECT count(DISTINCT stage) FROM events e
                       WHERE e.task_id=t.id AND e.kind='stage') DESC, created DESC LIMIT 1
@@ -123,14 +168,14 @@ def load_run(task_id: str | None) -> tuple:
         ).fetchone()
         if not row:
             raise SystemExit("未找到已完成的调研，请检查任务编号或数据目录。")
-        tid, raw = row
+        tid, raw, topic = row
         events = [
-            dict(stage=stage, message=message, kind=kind)
-            for stage, message, kind in db.execute(
-                "SELECT stage,message,kind FROM events WHERE task_id=? ORDER BY id", (tid,)
+            dict(stage=stage, message=message, kind=kind, at=at)
+            for stage, message, kind, at in db.execute(
+                "SELECT stage,message,kind,at FROM events WHERE task_id=? ORDER BY id", (tid,)
             )
         ]
-    return tid, json.loads(raw), events
+    return tid, publication_state(json.loads(raw), topic), events
 
 
 def walkthrough(task_id: str | None) -> None:
@@ -144,7 +189,11 @@ def walkthrough(task_id: str | None) -> None:
     item = next(e for e in result["evidence"] if e["id"] == claim["evidence_ids"][0])
     blocks = result["readings"][item["paper_id"]]["blocks"]
     block = next(b for b in blocks if b["id"] == item["block_id"])
-    if item["quote"] not in block["text"]:
+    if (
+        not item["quote"].strip()
+        or item["quote"] not in block["text"]
+        or item.get("page") != block.get("page")
+    ):
         raise RuntimeError("首段证据无法回查")
     print(f"首段 → {item['id']} → {item['paper_id']} / {block['id']} → 原文核对通过")
     print(
@@ -189,12 +238,26 @@ def walkthrough(task_id: str | None) -> None:
         "stages": STAGES,
         "sequence": [e["stage"] for e in events if e["kind"] == "stage"],
         "sources": examples(),
-        "planning_graph": build_topic_graph().get_graph().draw_mermaid(),
-        "conversation_graph": build_chat_graph().get_graph().draw_mermaid(),
+        "routes": {
+            key: [
+                {"from": e.source, "to": e.target, "conditional": e.conditional}
+                for e in compiled_graph.edges
+            ]
+            for key, compiled_graph in (
+                ("graph", compiled),
+                ("planning", build_topic_graph().get_graph()),
+                ("conversation", build_chat_graph().get_graph()),
+            )
+        },
         "state": snapshot,
-        "events": [{"stage": e["stage"], "message": e["message"]} for e in events],
+        "events": events,
         "edges": [[e.source, e.target] for e in compiled.edges],
-        "proof": {"claim": claim, "evidence": item, "block": block},
+        "proof": {
+            "number": result["evidence"].index(item) + 1,
+            "claim": claim,
+            "evidence": item,
+            "block": block,
+        },
     }
     template = Path(__file__).with_suffix(".html").read_text(encoding="utf-8")
     payload = json.dumps(data, ensure_ascii=False).replace("<", "\\u003c")
