@@ -11,7 +11,7 @@ from litresearch.workbench.api import create_app
 from litresearch.workbench.model import ModelClient
 
 
-@pytest.mark.parametrize("command", ["pause", "cancel", "pause_cancel"])
+@pytest.mark.parametrize("command", ["pause", "cancel", "pause_cancel", "shutdown"])
 def test_control_inflight_task(tmp_path, research_services, monkeypatch, command):
     started, interrupted = threading.Event(), threading.Event()
     original = ModelClient._post
@@ -47,16 +47,18 @@ def test_control_inflight_task(tmp_path, research_services, monkeypatch, command
         assert "max_calls" not in task["request"] and "token_budget" not in task["request"]
         op = "cancel" if command == "cancel" else "pause"
         expected = "cancelled" if command == "cancel" else "paused"
-        assert client.post(path + "/" + op).raise_for_status().json()["status"] == expected
-        assert interrupted.wait(2)
-        assert client.get(path).json()["status"] == expected
-        assert client.post(path + "/" + op).status_code == 200
-        assert "event: done" in client.get(path + "/events").text
-        assert client.get("/api/health").json()["running_tasks"] == 0
+        if command != "shutdown":
+            assert client.post(path + "/" + op).raise_for_status().json()["status"] == expected
+            assert client.get(path).json()["status"] == expected
+            assert client.post(path + "/" + op).status_code == 200
+            assert "event: done" in client.get(path + "/events").text
+            assert client.get("/api/health").json()["running_tasks"] == 0
+
+    assert interrupted.wait(2)
 
     with TestClient(create_app(tmp_path)) as client:
         assert client.get(path).json()["status"] == expected
-        if command == "pause":
+        if command in ("pause", "shutdown"):
             assert client.post(path + "/resume").status_code == 200
             assert "event: done" in client.get(path + "/events").text
             current = client.get(path).json()
