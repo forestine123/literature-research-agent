@@ -37,8 +37,8 @@ export type TopicChanges = Partial<
   }
 >;
 
-type Candidate = { title: string; focus: string; source_ids: number[] };
-type Source = { id: number; title: string; url: string; date: string };
+type Candidate = { title: string; focus: string; rationale?: string; source_ids: number[] };
+type Source = { id: number; title: string; url: string; date: string; source?: string };
 type Reply = {
   created?: string;
   token?: string;
@@ -80,11 +80,15 @@ const emit = defineEmits<{
 
 // 只保存本次草稿的完整轮次。中断和失败的请求不作为后续上下文。
 const turns = ref<Turn[]>(
-  (props.initialTurns || []).map((t) => ({ ...t, sources: t.sources.filter(safeLink) })),
+  (props.initialTurns || []).map((t) => ({
+    ...t,
+    sources: t.sources.filter(safeLink),
+  })),
 );
 // 输入框只绑定尚未发送的内容。正在回复的问题另存，刷新后可独立接回。
 const pendingQuestion = ref(props.initialPending || "");
 const failedQuestion = ref("");
+const interrupted = ref<{ question: string; answer: string } | null>(null);
 const cancelling = ref(false);
 const draft = ref(props.initialDraft || ""),
   error = ref(""),
@@ -122,7 +126,10 @@ function buildHistory() {
     const content = [options, turn.answer].filter(Boolean).join("\n");
     return [
       { role: "user", content: turn.question },
-      { role: "assistant", content: Array.from(content).slice(0, 4000).join("") },
+      {
+        role: "assistant",
+        content: Array.from(content).slice(0, 4000).join(""),
+      },
     ];
   });
 }
@@ -136,6 +143,14 @@ function safeLink(source: Source) {
 }
 function hostname(source: Source) {
   return new URL(source.url).hostname;
+}
+function sourceLabel(source: Source) {
+  const providers: Record<string, string> = {
+    arxiv: "arXiv",
+    openalex: "OpenAlex",
+    semantic_scholar: "Semantic Scholar",
+  };
+  return providers[source.source || ""] || "网页 · " + hostname(source);
 }
 function linkedSources(turn: Turn, candidate: Candidate) {
   return turn.sources.filter((source) => candidate.source_ids.includes(source.id));
@@ -196,6 +211,7 @@ async function respond(resume: boolean, retry = false) {
   if (!question || request.value || compressing.value || (!resume && props.busy)) return;
   error.value = "";
   failedQuestion.value = "";
+  interrupted.value = null;
   if (!resume) {
     pendingQuestion.value = question;
     if (!retry) draft.value = "";
@@ -230,7 +246,10 @@ async function respond(resume: boolean, retry = false) {
         ? { signal: controller.signal }
         : {
             method: "POST",
-            headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
+            headers: {
+              "Content-Type": "application/json",
+              Accept: "text/event-stream",
+            },
             body: JSON.stringify(body),
             signal: controller.signal,
           },
@@ -293,11 +312,21 @@ async function respond(resume: boolean, retry = false) {
     ];
     pendingQuestion.value = "";
     disconnect();
-    scrollDown();
+    if (result.suggestions.length && follow) {
+      await nextTick();
+      const box = messages.value;
+      const latest = box?.querySelector(".topic-turn:last-child");
+      if (box && latest)
+        box.scrollTop += latest.getBoundingClientRect().top - box.getBoundingClientRect().top - 8;
+    } else scrollDown();
     await props.saveBeforeSend();
   } catch (e) {
     if (!controller.signal.aborted) {
-      recover(question);
+      if (partial.value) {
+        interrupted.value = { question, answer: partial.value };
+        failedQuestion.value = question;
+        pendingQuestion.value = "";
+      } else recover(question);
       error.value =
         e instanceof TypeError || e instanceof SyntaxError
           ? "对话服务暂时不可用，请重试。"
@@ -367,21 +396,27 @@ function keydown(event: KeyboardEvent) {
           <p v-if="turn.preserved?.length" class="turn-note">
             已保留你手动修改的{{ turn.preserved.join("、") }}。
           </p>
-          <p v-if="turn.search_notice" class="turn-note">{{ turn.search_notice }}</p>
+          <p v-if="turn.search_notice" class="turn-note">
+            {{ turn.search_notice }}
+          </p>
           <section class="candidate" v-for="(item, i) in turn.suggestions" :key="i">
-            <h3>{{ item.title }}</h3>
+            <h3><span v-if="i === 0 && turn.suggestions.length > 1">首选</span>{{ item.title }}</h3>
             <p>{{ item.focus }}</p>
+            <p v-if="item.rationale" class="rationale">{{ item.rationale }}</p>
             <div class="candidate-actions">
-              <a
-                v-for="source in linkedSources(turn, item)"
-                :key="source.id"
-                :href="source.url"
-                :aria-label="'来源 ' + source.id + ' ' + source.title"
-                :title="source.title"
-                target="_blank"
-                rel="noopener noreferrer"
-                >[{{ source.id }}]</a
-              >
+              <details v-if="linkedSources(turn, item).length" class="candidate-sources">
+                <summary>相关资料 · {{ linkedSources(turn, item).length }}</summary>
+                <a
+                  v-for="source in linkedSources(turn, item)"
+                  :key="source.id"
+                  class="topic-source"
+                  :href="source.url"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  ><span>[{{ source.id }}] {{ source.title }} <ExternalLink :size="12" /></span>
+                  <time>{{ sourceLabel(source) }}　{{ source.date?.slice(0, 10) }}</time>
+                </a>
+              </details>
               <button v-if="topic === item.title && focus === item.focus" class="plain" disabled>
                 <Check :size="14" />已填入
               </button>
@@ -391,7 +426,7 @@ function keydown(event: KeyboardEvent) {
             </div>
           </section>
           <details v-if="turn.sources.length" class="chat-sources">
-            <summary><Globe :size="14" />网页来源 · {{ turn.sources.length }}</summary>
+            <summary><Globe :size="14" />全部选题资料 · {{ turn.sources.length }}</summary>
             <p class="search-query" v-if="turn.query">检索词　{{ turn.query }}</p>
             <a
               v-for="source in turn.sources"
@@ -403,12 +438,22 @@ function keydown(event: KeyboardEvent) {
             >
               <span>[{{ source.id }}] {{ source.title || source.url }} <ExternalLink :size="13" /></span>
               <small
-                >{{ hostname(source) }}<time v-if="source.date"> · {{ source.date }}</time></small
+                >{{ sourceLabel(source)
+                }}<time v-if="source.date"> · {{ source.date.slice(0, 10) }}</time></small
               >
             </a>
           </details>
         </article>
       </section>
+      <template v-if="interrupted">
+        <article class="chat-message user">
+          <p>{{ interrupted.question }}</p>
+        </article>
+        <article class="chat-message assistant">
+          <div class="message-label"><span>知序</span></div>
+          <MarkdownReply :content="interrupted.answer" />
+        </article>
+      </template>
       <template v-if="request">
         <article class="chat-message user">
           <p>{{ pendingQuestion }}</p>
@@ -504,11 +549,36 @@ function keydown(event: KeyboardEvent) {
   font-weight: 600;
   line-height: 1.55;
 }
+.candidate h3 span {
+  color: var(--muted);
+  font-weight: 500;
+  margin-right: 8px;
+  font-size: 12px;
+}
+.candidate-sources {
+  min-width: 0;
+  font-size: 13px;
+  color: var(--muted);
+}
+.candidate-sources[open] {
+  order: 1;
+  flex-basis: 100%;
+}
+.candidate-sources summary {
+  cursor: pointer;
+}
+.candidate-sources a {
+  overflow-wrap: anywhere;
+}
 .candidate p {
   color: #51545b;
   margin-top: 6px;
   font-size: 14px;
   line-height: 1.7;
+}
+.candidate .rationale {
+  font-size: 13px;
+  color: var(--muted);
 }
 .candidate-actions,
 .chat-error > div {

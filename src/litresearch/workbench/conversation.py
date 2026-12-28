@@ -23,6 +23,18 @@ def conversation_context(task, messages, question, scope=None):
 async def reply(store, session_id, task_id, message_id, question, lookup_only=False, live=None):
     started = monotonic()
     usage = {}
+
+    def finish_incomplete(status: str, reason: str):
+        # 将是否已经展示正文作为持久化边界，也覆盖中止与生成之后的意外错误。
+        text = live.text if live else ""
+        store.finish_chat(
+            message_id,
+            text or reason,
+            usage=usage,
+            status=status,
+            context={"partial": bool(text), "elapsed_ms": round((monotonic() - started) * 1000)},
+        )
+
     try:
         task = store.get(task_id)
         if task["session_id"] != session_id:
@@ -88,15 +100,13 @@ async def reply(store, session_id, task_id, message_id, question, lookup_only=Fa
                 "scope": scope or {},
                 "target": result["context"].get("target", {}),
                 "sources": result["sources"],
-                "mode": "lookup" if local else "model",
+                "mode": "lookup" if local else "digest" if result.get("extractive") else "model",
                 "coverage": result["context"]["coverage"],
                 "elapsed_ms": round((monotonic() - started) * 1000),
             },
         )
     except asyncio.CancelledError:
-        store.finish_chat(
-            message_id, "回复已停止。可以调整问题后重新发送。", usage=usage, status="cancelled"
-        )
+        finish_incomplete("cancelled", "回复已停止。可以调整问题后重新发送。")
         raise
     except Exception as exc:
         reason = (
@@ -104,4 +114,4 @@ async def reply(store, session_id, task_id, message_id, question, lookup_only=Fa
             if isinstance(exc, ModelError)
             else "会话回复失败，请检查当前版本的材料或重新提问。"
         )
-        store.finish_chat(message_id, reason, usage=usage, status="failed")
+        finish_incomplete("failed", reason)

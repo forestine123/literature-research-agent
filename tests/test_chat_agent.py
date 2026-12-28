@@ -298,3 +298,89 @@ def test_authorship_and_references_ignore_appendix_and_candidate_only(study):
     state["frontmatter"] = {"abstract": {"text": "无编号摘要", "evidence_ids": ["E-2"]}}
     ctx = conversation_context(task, [], "左侧这篇论文写了什么", auto)
     assert ctx["target"]["kind"] == "paper" and ctx["papers"][1]["cited_in"] == ["摘要"]
+
+
+def test_paper_overview_uses_only_verified_original_on_invalid_reply(study, monkeypatch):
+    from litresearch.workbench.streaming import LiveAnswer
+
+    store, tid = study
+    state = store.get(tid)["state"]
+    state["readings"]["p2"]["pdf_sha256"] = "abc"
+    state["audited_papers"] = ["p2"]
+    state["evidence"][1].update(page=1, dimension="方法", claim="论文乙的研究方法。")
+    store.checkpoint(tid, state, "write")
+
+    async def wrong(self, provider, payload):
+        context = json.loads(payload)["data"]
+        assert not context["report_sections"] and [p["id"] for p in context["papers"]] == ["p2"]
+        return json.dumps(
+            {"answer": "不应显示错引", "uses_paper_facts": True, "evidence_ids": ["E-1"]}
+        ), (10, 5)
+
+    monkeypatch.setattr(ModelClient, "_post", wrong)
+    scope = resolve_scope(store.get(tid), ChatScope(kind="paper", id="p2"))
+    mid = store.begin_chat(tid, tid, "看看这篇论文", scope)
+    asyncio.run(reply(store, tid, tid, mid, "看看这篇论文", live=LiveAnswer()))
+    msg = store.session(tid)["messages"][-1]
+    assert msg["status"] == "completed" and msg["context"]["mode"] == "digest"
+    assert msg["evidence_ids"] == ["E-2"] and "论文乙的研究方法" in msg["content"]
+    assert msg["context"]["sources"][0]["quote"] == "论文乙的第一页原文。"
+    assert "错引" not in msg["content"]
+
+
+def test_partial_reply_saved_without_citations_or_memory(study, monkeypatch):
+    import httpx
+
+    from litresearch.workbench.chat.memory import completed_pairs
+    from litresearch.workbench.streaming import LiveAnswer
+
+    store, tid = study
+
+    async def disconnected(self, provider, payload):
+        self.live.update("已展示的前文")
+        raise httpx.ReadError("test")
+
+    monkeypatch.setattr(ModelClient, "_post", disconnected)
+    mid = store.begin_chat(tid, tid, "看看这篇论文")
+    asyncio.run(reply(store, tid, tid, mid, "看看这篇论文", live=LiveAnswer()))
+    messages = Store(store.root).session(tid)["messages"]
+    msg = messages[-1]
+    assert msg["status"] == "failed" and msg["context"]["partial"]
+    assert msg["content"] == "已展示的前文" and msg["usage"]["chat"]["calls"] == 1
+    assert not msg["evidence_ids"] and not completed_pairs(messages)
+
+
+@pytest.mark.parametrize("status", ["cancelled", "failed"])
+def test_partial_text_persists_on_stop_or_unexpected_error(study, monkeypatch, status):
+    from litresearch.workbench.streaming import LiveAnswer
+
+    store, tid = study
+
+    started = asyncio.Event()
+
+    async def stop(self, provider, payload):
+        self.live.update("有用的前半段")
+        started.set()
+        if status == "cancelled":
+            await asyncio.Event().wait()
+        raise RuntimeError()
+
+    monkeypatch.setattr(ModelClient, "_post", stop)
+    mid = store.begin_chat(tid, tid, "解释这一节")
+
+    async def exercise():
+        job = asyncio.create_task(reply(store, tid, tid, mid, "解释这一节", live=LiveAnswer()))
+        await asyncio.wait_for(started.wait(), 5)
+        if status == "cancelled":
+            # 和 /messages/cancel 一样中止外层会话任务。
+            job.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await job
+        else:
+            await job
+
+    asyncio.run(exercise())
+    stored = store.session(tid)["messages"][-1]
+    assert stored["content"] == "有用的前半段"
+    assert stored["status"] == status and stored["context"]["partial"]
+    assert not stored["evidence_ids"]

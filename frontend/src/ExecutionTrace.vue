@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
 import { Check, ChevronDown, LoaderCircle, ArrowUpRight, Circle, AlertCircle } from "lucide-vue-next";
+import { evidenceLabel } from "./readingContext";
 import { duration, useStageTimes } from "./time";
 const props = defineProps<{ task: any; events: any[] }>();
 const emit = defineEmits(["navigate"]);
@@ -19,12 +20,13 @@ function status(id: string) {
   if (state.value.done?.includes(id)) return "completed";
   if (props.task.stage === id)
     return ["running", "queued"].includes(props.task.status) ? "running" : props.task.status;
-  return "pending";
+  return props.task.status === "cancelled" ? "skipped" : "pending";
 }
 const labels: Record<string, string> = {
   completed: "已完成",
   running: "执行中",
   pending: "等待执行",
+  skipped: "未执行",
   failed: "失败",
   interrupted: "已中断",
   paused: "已暂停",
@@ -33,19 +35,36 @@ const labels: Record<string, string> = {
 };
 function output(id: string) {
   const s = state.value;
-  return (
-    {
-      search: `${round.value > 1 ? `${round.value} 批检索` : `${s.plan?.queries?.length || 0} 条检索词`} · ${s.papers?.length || 0} 篇候选文献`,
-      read: `${Object.values(s.readings || {}).filter((r: any) => r.level === "fulltext").length} 篇全文 · ${s.evidence?.length || 0} 条证据`,
-      analyse: s.analysis?.claims?.length
-        ? `${s.plan?.subtopics?.length || 0} 个子主题 · ${s.analysis.claims.length} 条综合结论`
-        : s.audited_papers?.length
-          ? `已复核 ${s.audited_papers.length} 篇文献`
-          : "等待分析",
-      outline: `${s.outline?.sections?.length || 0} 个章节`,
-      write: `${s.sections?.length || 0} 节正文 · ${s.report ? "报告已保存" : "等待报告产出"}`,
-    } as Record<string, string>
-  )[id];
+  if (status(id) === "pending") return "";
+  const count = (n: number | undefined, unit: string) => n ? n + " " + unit : "";
+  const join = (...items: string[]) => items.filter(Boolean).join(" · ");
+  switch (id) {
+    case "search":
+      return join(
+        props.task.request.include_online === false ? "" :
+          round.value > 1 ? count(round.value, "批检索") : count(s.plan?.queries?.length, "条检索词"),
+        count(s.papers?.length, "篇文献"),
+      );
+    case "read":
+      return join(
+        count(Object.values(s.readings || {}).filter((r: any) => r.level === "fulltext").length, "篇全文"),
+        count(s.evidence?.length, "条证据"),
+      );
+    case "analyse":
+      return s.analysis?.claims?.length
+        ? join(count(s.plan?.subtopics?.length, "个子主题"), count(s.analysis.claims.length, "条综合结论"))
+        : s.audited_papers?.length ? `已复核 ${s.audited_papers.length} 篇文献` : "";
+    case "outline": return count(s.outline?.sections?.length, "个章节");
+    case "write": return count(s.sections?.length, "节正文");
+    default: return "";
+  }
+}
+function showResult(stage: typeof stages[number]) {
+  if (stage.id === "outline" || stage.id === "analyse") {
+    expanded.value = expanded.value === stage.id ? "" : stage.id;
+    return;
+  }
+  emit("navigate", stage.target);
 }
 function calls(id: string) {
   const all = props.events.filter((e) => e.stage === id);
@@ -143,17 +162,37 @@ function input(id: string) {
           >{{ labels[status(stage.id)] || status(stage.id) }}</span
         ><ChevronDown :size="16" :class="{ rotated: expanded === stage.id }" />
       </button>
-      <div class="trace-outcome">
+      <div class="trace-outcome" v-if="output(stage.id)">
         <span>{{ output(stage.id) }}</span
         ><button
           v-if="state.done?.includes(stage.id) || (stage.id === 'read' && state.evidence?.length)"
-          @click="emit('navigate', stage.target)"
+          @click="showResult(stage)"
         >
-          查看成果<ArrowUpRight :size="14" />
+          <template v-if="['analyse', 'outline'].includes(stage.id)">{{ expanded === stage.id ? "收起" : "展开成果" }}</template>
+          <template v-else>查看成果<ArrowUpRight :size="14" /></template>
         </button>
       </div>
       <Transition name="panel"
         ><div v-if="expanded === stage.id" :id="'trace-' + stage.id" class="trace-body">
+          <div v-if="stage.id === 'outline' && state.outline" class="trace-outline">
+            <p v-for="(section, j) in state.outline.sections" :key="j">
+              {{ Number(j) + 1 }}. {{ section.title }}
+              <small>· {{ section.evidence_ids.length }} 条证据</small>
+            </p>
+          </div>
+          <div v-if="stage.id === 'analyse' && state.analysis" class="trace-analysis">
+            <b>综合结论</b>
+            <p v-for="(claim, j) in state.analysis.claims" :key="j">
+              {{ claim.text
+              }}<button
+                v-for="id in claim.evidence_ids"
+                :key="id"
+                @click="emit('navigate', { target: 'evidence', evidenceId: id })"
+              >
+                {{ evidenceLabel(state.evidence, id) }}
+              </button>
+            </p>
+          </div>
           <div class="trace-input">
             <b>本阶段输入</b>
             <p>{{ input(stage.id) }}</p>
@@ -203,25 +242,6 @@ function input(id: string) {
               <summary>详情</summary>
               <pre>{{ JSON.stringify(event.detail, null, 2) }}</pre>
             </details>
-          </div>
-          <div v-if="stage.id === 'outline' && state.outline" class="trace-outline">
-            <p v-for="(section, j) in state.outline.sections" :key="j">
-              {{ Number(j) + 1 }}. {{ section.title }}
-              <small>· {{ section.evidence_ids.length }} 条证据</small>
-            </p>
-          </div>
-          <div v-if="stage.id === 'analyse' && state.analysis" class="trace-analysis">
-            <b>综合分析产物</b>
-            <p v-for="(claim, j) in state.analysis.claims.slice(0, 3)" :key="j">
-              {{ claim.text
-              }}<button
-                v-for="id in claim.evidence_ids"
-                :key="id"
-                @click="emit('navigate', { target: 'evidence', evidenceId: id })"
-              >
-                查看证据 {{ id }}
-              </button>
-            </p>
           </div>
         </div></Transition
       >
@@ -345,9 +365,8 @@ function input(id: string) {
   background: #fff;
   position: relative;
 }
-.trace-stage.running {
-  border-color: #9fb3ef;
-  box-shadow: 0 0 0 3px #4865d90a;
+.execution-trace .trace-toggle:not(:has(+ .trace-outcome)) {
+  padding-bottom: 16px;
 }
 .trace-toggle {
   width: 100%;

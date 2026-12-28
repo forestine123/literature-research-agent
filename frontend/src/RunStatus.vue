@@ -2,7 +2,7 @@
 import { computed, onMounted, onUnmounted, ref } from "vue";
 import { Activity, CheckCircle2, WifiOff, ArrowUpRight, PauseCircle } from "lucide-vue-next";
 import { duration, stageTimes } from "./time";
-const props = defineProps<{ task: any; events: any[]; connection: string }>();
+const props = defineProps<{ task: any; events: any[]; connection: string; showDetails: boolean }>();
 defineEmits(["details"]);
 const now = ref(Date.now());
 let clock: ReturnType<typeof setInterval>;
@@ -75,7 +75,7 @@ const detail = computed(() => {
         ><span>{{ age < 5 ? "刚刚更新" : `${age} 秒前更新` }}</span>
       </div>
     </div>
-    <button class="plain run-details" @click="$emit('details')">
+    <button v-if="showDetails" class="plain run-details" @click="$emit('details')">
       查看过程<ArrowUpRight :size="15" />
     </button>
   </section>

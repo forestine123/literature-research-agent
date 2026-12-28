@@ -4,6 +4,8 @@
 
 ## 讲解 Agent 源码
 
+现场演示可按 [两个 Agent 的讲解顺序与示例问题](docs/two-agents-demo.md) 操作。用 [全流程验证记录](docs/demo-validation.md) 对照每步产物、耗时和异常分支。
+
 先读 [工作台 Agent 源码讲解](docs/agent-guide.md)，从 [LangGraph 图](src/litresearch/workbench/agent/graph.py) 进入 [五个节点](src/litresearch/workbench/agent/nodes)，在 [工具入口](src/litresearch/workbench/agent/tools.py) 查看每次调用如何记录。讲解页可逐个切换源码、产物和执行记录，也能从正文回查原文。
 
 ```powershell
@@ -57,7 +59,7 @@ uv run litresearch-web
 
 [使用方法、独立对话图与验收记录](docs/sessions-and-usage.md) · [对话图源码](src/litresearch/workbench/chat/graph.py)
 
-首页的研究对话可以自由聊天，不会因为普通问题擅自填写草稿。新建和追加调研时，[选题图](src/litresearch/workbench/chat/topics.py) 按指令编辑草稿。配置可用时按需调用 [DeepSeek 网页搜索工具](src/litresearch/workbench/chat/web_search.py)。调研开始后，研究对话自动识别左侧稿件、参考文献和证据。问“你写的这篇为什么引用它”可结合章节与原文追问。
+首页和追加调研默认围绕论文选题。[选题图](src/litresearch/workbench/chat/topics.py) 根据研究方向查找资料，再给出题目、关注点和取舍。补充偏好可以继续收窄，明确说“用第二个”或点击填入才更新草稿。要临时闲聊可以说“这轮先闲聊”。[选题资料工具](src/litresearch/workbench/chat/topic_sources.py) 并发查询勾选的学术来源和可用的 DeepSeek 搜索。调研开始后，研究对话自动识别左侧稿件、参考文献和证据。问“你写的这篇为什么引用它”可结合章节与原文追问。
 
 ## 已实现与边界
 

@@ -4,6 +4,58 @@ import re
 
 from ..schemas import ChatScope
 
+_NUMBER = r"(?:\d{1,9}|[一二三四五六七八九]?十[一二三四五六七八九]?|[一二三四五六七八九])"
+_SEPARATOR = r"\s*[、，,和与及]\s*"
+_VISIBLE_EVIDENCE = re.compile(
+    rf"证据(?:编号)?\s*[#＃]?\s*(\d{{1,9}}(?:{_SEPARATOR}\d{{1,9}})*)(?!\d|[.．]\d|\s*[年篇页条%％])"
+    rf"|第\s*({_NUMBER}(?:\s*条?{_SEPARATOR}第?\s*{_NUMBER})*)\s*条\s*证据"
+)
+
+
+def ordinal_number(raw: str) -> int:
+    if raw.isdigit():
+        return int(raw)
+    digits = "零一二三四五六七八九"
+    if "十" in raw:
+        tens, ones = raw.split("十")
+        return 10 * digits.index(tens or "一") + digits.index(ones or "零")
+    return digits.index(raw)
+
+
+def numbered_evidence(task: dict, question: str) -> dict:
+    """按页面和下载稿的顺序解释「证据 35」「第 3、5 条证据」，保留提问次序。"""
+    numbers = list(
+        dict.fromkeys(
+            ordinal_number(raw)
+            for match in _VISIBLE_EVIDENCE.finditer(question)
+            for raw in re.findall(_NUMBER, match[1] or match[2])
+        )
+    )
+    if not numbers:
+        return {}
+    evidence = task["state"].get("evidence", [])
+    missing = [n for n in numbers if not 1 <= n <= len(evidence)]
+    target = {
+        "kind": "index",
+        "id": task["id"],
+        "label": "证据索引",
+        "automatic": True,
+        "evidence_numbers": numbers,
+        "missing_evidence_numbers": missing,
+    }
+    if missing:
+        target["notice"] = "本版本没有这些缺失编号，请说明缺失，不能用其他证据替代。"
+    elif len(numbers) == 1:
+        item = evidence[numbers[0] - 1]
+        target.update(
+            kind="evidence",
+            id=item["id"],
+            label=f"证据 {numbers[0]}",
+            paper_id=item.get("paper_id"),
+            block_id=item.get("block_id"),
+        )
+    return target
+
 
 def terms(text: str) -> set[str]:
     words = re.findall(r"[a-z0-9]+|[\u4e00-\u9fff]+", text.lower())
@@ -135,6 +187,8 @@ def discussion_target(task: dict, parts: list[dict], question: str, scope: dict)
     """显式固定优先。自动跟随时，区分系统生成的成稿与文献库里的原论文。"""
     if scope and not scope.get("automatic"):
         return scope
+    if target := numbered_evidence(task, question):
+        return target
     kind = scope.get("kind")
     report = {"kind": "report", "id": task["id"], "label": "调研报告", "automatic": True}
     if re.search(
@@ -203,7 +257,12 @@ def prepare_context(task: dict, messages: list[dict], question: str, scope=None)
     parts = report_parts(state)
     target = discussion_target(task, parts, question, scope or {})
     # 页面提供指代，提及明确论文或跨文献对比时仍允许跨章节检索。
-    focus = target if target.get("kind") in {"section", "paper", "block", "evidence"} else {}
+    focus = (
+        target
+        if target.get("kind") in {"section", "paper", "block", "evidence"}
+        or target.get("evidence_numbers")
+        else {}
+    )
     reviewing = target.get("kind") == "report" and bool(
         re.search(
             "这篇|这份|整篇|整份|全文|看看|点评|评[价析]|写的|生成的|概括|总结|审阅", question

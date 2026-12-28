@@ -105,7 +105,7 @@ class Changes(Record):
 
 
 class SearchIntent(Record):
-    action: Literal["chat", "discuss", "edit", "recommend", "configure"]
+    action: Literal["chat", "clarify", "discuss", "edit", "recommend", "configure"]
     query: str = Field(
         default="", max_length=200, description="需要网页资料时填写独立的学术检索词，其他情况留空"
     )
@@ -118,15 +118,15 @@ class SearchIntent(Record):
     answer: str = Field(
         default="",
         max_length=4000,
-        description="chat 时自然完整地回复对方；edit 时简要答复，无需确认",
+        description="clarify 只问缺失的专业或研究对象，edit 简短说明改动，拟题时留空",
     )
 
 
 def resolve_changes(intent: SearchIntent, draft: TopicInput) -> dict:
     """先处理上一轮选择，再叠加本次指令。网页不会参与修改来源或附件。"""
     changes = intent.changes.model_dump(exclude_none=True)
-    if intent.action in {"chat", "discuss"}:
-        if intent.action == "chat" and not intent.answer:
+    if intent.action in {"chat", "clarify", "discuss"}:
+        if intent.action in {"chat", "clarify"} and not intent.answer:
             raise ValueError("普通对话直接在 answer 给出自然的完整回答")
         if changes or intent.candidate:
             raise ValueError("只讨论时不可修改表单")

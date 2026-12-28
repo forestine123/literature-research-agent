@@ -9,9 +9,10 @@ import pytest
 from fastapi.testclient import TestClient
 
 from litresearch.workbench.api import create_app
+from litresearch.workbench.chat.graph import validate_answer
 from litresearch.workbench.chat.topic_form import SearchIntent
-from litresearch.workbench.model import ModelClient
-from litresearch.workbench.schemas import Request, Settings
+from litresearch.workbench.model import ModelClient, ReplyInterrupted
+from litresearch.workbench.schemas import ChatAnswer, ChatCitations, Request, Settings
 from litresearch.workbench.streaming import LiveAnswer, answer_prefix, event, read_completion
 
 
@@ -27,7 +28,7 @@ def test_only_visible_root_answer_streams_during_planning():
     assert answer_prefix('{"action":"recommend","answer":"内部规划"}', True) == ""
     assert answer_prefix('{"changes":{"answer":"内部修改"}}', False) == ""
     assert answer_prefix('{"answer":"还未选择动作"', True) == ""
-    assert answer_prefix('{"action":"edit","answer":"改好', True) == "改好"
+    assert answer_prefix('{"action":"edit","answer":"改好', True) == ""
     assert (
         answer_prefix("""```json\n{"answer":"换行\\n引号\\"和\\ud83c\\udf31""", False)
         == '换行\n引号"和🌱'
@@ -98,7 +99,7 @@ def test_incomplete_or_failed_stream_is_not_success(ending):
     assert "secret" not in str(error.value)
 
 
-def test_live_answer_delta_retry_reset_and_finish():
+def test_visible_answer_cannot_be_cleared_or_rewritten():
     async def run():
         live = LiveAnswer()
         finish = asyncio.Event()
@@ -110,14 +111,13 @@ def test_live_answer_delta_retry_reset_and_finish():
         live.update("前文")
         assert await anext(stream) == event("delta", "文")
         live.update("", "正在重试")
-        assert await anext(stream) == event("phase", "正在重试")
-        assert await anext(stream) == event("replace", "")
         live.update("新答案")
+        assert live.text == "前文" and live.phase == "正在回复"
+        live.update("前文继续")
         finish.set()
         await task
         assert [line async for line in stream] == [
-            event("phase", "正在回复"),
-            event("delta", "新答案"),
+            event("delta", "继续"),
         ]
 
     asyncio.run(asyncio.wait_for(run(), timeout=3))
@@ -137,10 +137,10 @@ def test_model_retries_within_budget_for_stream_rejection_or_invalid_result(unsu
                 return httpx.Response(422)
             return httpx.Response(
                 200,
-                text=delta('{"action":"chat","answer":"未验证","unexpected":true}')
+                text=delta('{"action":"edit","answer":"未验证","unexpected":true}')
                 + "data: [DONE]\n\n",
             )
-        assert live.phase == "正在重试" and not live.text
+        assert live.phase == "正在准备回复" and not live.text
         if unsupported:
             return httpx.Response(
                 200, json={"choices": [{"message": {"content": json.dumps(answer)}}]}
@@ -171,16 +171,16 @@ def test_topic_sse_returns_only_text_then_validated_result(tmp_path, monkeypatch
     app.state.store.save_settings(settings)
 
     async def post(self, provider, payload):
-        assert self.live is not None and self._planning
-        response = httpx.Response(
-            200, text=delta('{"action":"chat","answer":"**你好**"}') + "data: [DONE]\n\n"
-        )
+        assert self.live is not None and not self._planning
+        response = httpx.Response(200, text=delta('{"answer":"**你好**"}') + "data: [DONE]\n\n")
         return await read_completion(response, False, self.live, self._planning)
 
     monkeypatch.setattr(ModelClient, "_post", post)
     with TestClient(app) as client:
         response = client.post(
-            "/api/topics/discuss", json={"content": "你好"}, headers={"Accept": "text/event-stream"}
+            "/api/topics/discuss",
+            json={"content": "闲聊一下，你好"},
+            headers={"Accept": "text/event-stream"},
         )
         assert response.headers["content-type"].startswith("text/event-stream")
         assert event("delta", "**你好**") in response.text
@@ -232,3 +232,142 @@ def test_live_task_stream_is_bound_to_both_session_and_version(tmp_path, monkeyp
             assert client.get(correct).status_code == 204
         finally:
             release.set()
+
+
+class ObservedReply(LiveAnswer):
+    def __init__(self):
+        super().__init__()
+        self.frames = []
+
+    def update(self, text, phase="正在回复"):
+        self.frames.append((text, phase))
+        super().update(text, phase)
+
+
+def chat_model(handler, live):
+    settings = Settings()
+    settings.providers["default"].model = "test-model"
+    settings.providers["default"].base_url = "https://example.test/v1"
+    return ModelClient(
+        settings,
+        Request(topic="流式测试"),
+        lambda *_: None,
+        transport=httpx.MockTransport(handler),
+        live=live,
+    )
+
+
+def test_bad_sources_never_display_and_checks_do_not_repeat_per_token(monkeypatch):
+    live = ObservedReply()
+    data = {"evidence": [{"id": "E-1"}], "passages": []}
+    checks = []
+    original = ChatCitations.check_sources
+
+    def count(self, allowed):
+        checks.append(type(self).__name__)
+        original(self, allowed)
+
+    monkeypatch.setattr(ChatCitations, "check_sources", count)
+
+    def handler(request):
+        if not checks:
+            raw = '{"uses_paper_facts":true,"evidence_ids":["foreign"],"answer":"不属于这篇论文"}'
+        else:
+            assert not live.text and not any(text for text, _ in live.frames)
+            raw = (
+                '{"uses_paper_facts":true,"evidence_ids":["E-1"],"answer":"这一篇的依据在第一页。"}'
+            )
+        return httpx.Response(200, text="".join(map(delta, raw)) + "data: [DONE]\n\n")
+
+    client = chat_model(handler, live)
+    result = asyncio.run(
+        client.json("chat", "解读", data, ChatAnswer, lambda a: validate_answer(a, data))
+    )
+    assert checks == ["ChatCitations", "ChatAnswer"] * 2
+    assert client.usage["chat"]["calls"] == 2
+    assert result.answer == live.text == "这一篇的依据在第一页。"
+    texts = [s for s, _ in live.frames if s]
+    assert len(texts) > 5 and all(b.startswith(a) for a, b in zip(texts, texts[1:], strict=False))
+
+
+@pytest.mark.parametrize(
+    "schema,head",
+    [
+        (ChatAnswer, '{"uses_paper_facts":true,"evidence_ids":["E-1"],"answer":"'),
+        (SearchIntent, '{"action":"chat","answer":"'),
+    ],
+)
+@pytest.mark.parametrize("ending", ["", "data: [DONE]\n\n", 'data: {"error":"断开"}\n\n'])
+def test_visible_reply_survives_disconnect_and_malformed_json(schema, head, ending):
+    live = ObservedReply()
+
+    def handler(request):
+        return httpx.Response(200, text=delta(head + "已经收到的正文") + ending)
+
+    client = chat_model(handler, live)
+    with pytest.raises(ReplyInterrupted):
+        asyncio.run(
+            client.json("chat", "解读", {"evidence": [{"id": "E-1"}], "passages": []}, schema)
+        )
+    assert client.usage["chat"]["calls"] == 1
+    assert live.text == "已经收到的正文"
+    assert live.frames == [(live.text, "正在回复")]
+
+
+def test_body_first_and_minor_format_differences_complete_in_one_request():
+    live = ObservedReply()
+    data = {"evidence": [{"id": "E-1"}], "passages": []}
+
+    def handler(request):
+        raw = '{"answer":" \\n第一段\n第二段","evidence_ids":" E-1 ","extra_field":true}'
+        return httpx.Response(200, text="".join(map(delta, raw)) + "data: [DONE]\n\n")
+
+    client = chat_model(handler, live)
+    result = asyncio.run(
+        client.json("chat", "解读", data, ChatAnswer, lambda a: validate_answer(a, data))
+    )
+    assert live.frames == [("第一段\n第二段", "正在回复")]
+    assert result.uses_paper_facts and result.evidence_ids == ["E-1"]
+    assert client.usage["chat"]["calls"] == 1
+    assert ChatAnswer(answer="内容", evidence_ids=["E-1", " E-1 "]).evidence_ids == ["E-1"]
+    with pytest.raises(ValueError):
+        ChatAnswer(answer="内容", uses_paper_facts=True, evidence_ids=[]).check_sources({"E-1"})
+
+
+def test_fallback_shares_two_attempts_and_does_not_start_after_text():
+    from litresearch.workbench.model import ChatFormatError
+
+    calls = []
+
+    def handler(request):
+        calls.append(json.loads(request.content)["model"])
+        return httpx.Response(
+            200,
+            text=delta('{"uses_paper_facts":true,"evidence_ids":["wrong"],"answer":"错误来源"}')
+            + "data: [DONE]\n\n",
+        )
+
+    live = ObservedReply()
+    client = chat_model(handler, live)
+    cfg = client.settings
+    cfg.providers["second"] = cfg.providers["default"].model_copy(update={"model": "backup"})
+    cfg.fallbacks["analyse"] = "second"
+    data = {"evidence": [{"id": "E-1"}], "passages": []}
+    with pytest.raises(ChatFormatError):
+        asyncio.run(
+            client.json("chat", "解读", data, ChatAnswer, lambda a: validate_answer(a, data))
+        )
+    assert not live.text and calls == ["test-model", "backup"]
+
+    async def disconnect(provider, payload):
+        live.update("已显示")
+        calls.append(provider.model)
+        raise httpx.ReadError("paused")
+
+    client._post = disconnect
+    calls.clear()
+    with pytest.raises(ReplyInterrupted):
+        asyncio.run(
+            client.json("chat", "解读", data, ChatAnswer, lambda a: validate_answer(a, data))
+        )
+    assert calls == ["test-model"] and live.text == "已显示"

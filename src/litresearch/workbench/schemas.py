@@ -274,8 +274,11 @@ class ChatInput(Record):
     task_id: str = Field(pattern=r"^[a-f0-9]{32}$")
 
 
-class ChatAnswer(Record):
-    answer: str = Field(min_length=1, max_length=12000)
+class ChatCitations(Record):
+    """只读取来源声明，额外字段不能触发操作。"""
+
+    model_config = ConfigDict(extra="ignore")
+
     uses_paper_facts: bool = Field(
         description="回答是否包含具体论文事实、数字、实验方法或原文主张；纯问候、一般建议为false"
     )
@@ -283,3 +286,35 @@ class ChatAnswer(Record):
         max_length=20,
         description="使用论文事实时列出本次 evidence 或 passages 中的 id，纯聊天可为空",
     )
+
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_citations(cls, data):
+        """兼容服务返回的单个编号和重复编号。是否属于本轮仍由对话图严格验证。"""
+        if not isinstance(data, dict):
+            return data
+        value = data.copy()
+        ids = value.get("evidence_ids")
+        if isinstance(ids, str):
+            ids = [ids] if ids.strip() else []
+        if isinstance(ids, list) and all(isinstance(i, str) for i in ids):
+            value["evidence_ids"] = list(dict.fromkeys(i.strip() for i in ids))
+            if ids:
+                value.setdefault("uses_paper_facts", True)
+        if value.get("uses_paper_facts") is False and ids is None:
+            value["evidence_ids"] = []
+        return value
+
+    def check_sources(self, allowed: set[str]) -> None:
+        if not set(self.evidence_ids) <= allowed:
+            raise ValueError(
+                "回复只能引用本轮提供的 evidence 或 passages 编号，不能使用其他版本的引用"
+            )
+        if self.uses_paper_facts and not self.evidence_ids:
+            raise ValueError("回答包含论文事实，必须提供相应的 evidence_ids")
+
+
+class ChatAnswer(ChatCitations):
+    """将来源和可显示的正文分开处理。"""
+
+    answer: str = Field(min_length=1, max_length=12000)

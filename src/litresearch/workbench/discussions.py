@@ -8,7 +8,7 @@ from fastapi import APIRouter, HTTPException
 from fastapi.responses import Response, StreamingResponse
 
 from .chat.memory import completed_pairs, draft_pairs, load_memory, pair_text, prepare_memory
-from .chat.topic_form import TopicInput, Turn
+from .chat.topic_form import Candidate, TopicInput, Turn
 from .chat.topics import discuss
 from .model import ModelError
 from .projects import detail
@@ -84,6 +84,16 @@ def discussion_router(store, jobs):
                         Turn(role="assistant", content=turn["answer"][:4000]),
                     ]
                 )
+            # 选第几个始终以上一次已保存的候选为准，刷新、压缩和只讨论都不丢失。
+            previous = next(
+                (
+                    answer["context"]["suggestions"]
+                    for _, answer in reversed(pairs)
+                    if answer.get("context", {}).get("suggestions")
+                ),
+                [],
+            )
+            value.candidates = [Candidate(title=s["title"], focus=s["focus"]) for s in previous[:3]]
             result = await discuss(store.settings(), value, live)
             result.update(
                 original=value.current_values(),

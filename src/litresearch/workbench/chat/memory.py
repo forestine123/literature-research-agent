@@ -44,7 +44,8 @@ def pair_text(pair):
     options = reply.get("context", {}).get("suggestions", [])
     if options:
         answer += "\n选题候选\n" + "\n".join(
-            f"{i}. {s['title']}：{s['focus']}" for i, s in enumerate(options, 1)
+            f"{i}. {s['title']}。{s['focus']} {s.get('rationale', '')}"
+            for i, s in enumerate(options, 1)
         )
     return {"question": question["content"], "answer": answer}
 

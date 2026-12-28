@@ -20,8 +20,10 @@ export function useChatStream(afterText: () => void) {
     function render() {
       frame = 0;
       if (signal.aborted) return;
-      text.value = answer;
-      afterText();
+      if (answer.startsWith(text.value)) {
+        text.value = answer;
+        afterText();
+      }
     }
     try {
       while (!signal.aborted) {
@@ -45,22 +47,20 @@ export function useChatStream(afterText: () => void) {
               .join("\n"),
           );
           if (type === "failed") throw new Error(data);
-          if (type === "done") {
-            if (frame) {
-              cancelAnimationFrame(frame);
-              render();
-            }
-            return data as T;
-          }
+          if (type === "done") return data as T;
           if (type === "phase") phase.value = data;
-          if (type === "delta" || type === "replace") {
-            answer = type === "delta" ? answer + data : data;
+          if (type === "delta") {
+            answer += data;
             if (!frame) frame = requestAnimationFrame(render);
           }
         }
       }
       throw new Error("回复传输中断，请重试。");
     } finally {
+      if (frame && !signal.aborted) {
+        cancelAnimationFrame(frame);
+        render();
+      }
       await reader.cancel().catch(() => {});
     }
   }

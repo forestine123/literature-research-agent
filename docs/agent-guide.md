@@ -1,5 +1,7 @@
 # 知序文献调研 Agent 源码讲解
 
+[双 Agent 演示手册](two-agents-demo.md) · [实际验证记录](demo-validation.md)
+
 **从报告第一段倒着讲。** 先让听众看到一条引用能回到哪篇论文的哪一段，再展示检索、阅读、分析、大纲、写作五个节点如何共同保住这条引用。贯穿整条链的约束是，每条正文主张都要绑定本章允许的证据，证据中的引文可以在对应的原文块中找到。
 
 ## 1. 先跑一遍
@@ -28,12 +30,12 @@ flowchart LR
     F -->|开始调研| T["POST /api/tasks"]
 ```
 
-- `chat` 直接回复，可以连续讨论其他话题。此分支不访问网页、不推荐题目、不修改左侧草稿。
-- `edit` 直接改字段。说“换第二个，最多 8 篇”，服务端按序号取回题名和关注点，只改这三项。
-- `recommend` 生成候选，自动采用首选。`configure` 同时代选研究范围与高级参数。`discuss` 只回答问题。用户可以要求“先讨论，不要填表”。
-- [web_search.py](../src/litresearch/workbench/chat/web_search.py) 筛选真实网页的标题、摘要和链接，按地址去重。来源和附件等参数由搜索前的意图决定，网页不参与这些变更。搜索不可用时继续使用已配置的对话模型。
+- 草稿页默认协助选题。说出研究方向后，助手检索资料并给出 2 至 3 个题目。每个候选下面的「相关资料」可展开查看来源。偏好反馈会影响下一轮推荐。用户明确选题或授权代填后才修改左侧。
+- [topic_goal.py](../src/litresearch/workbench/chat/topic_goal.py) 根据当前指令确定题名和参数的可写范围。清楚指定“用第二个”时，直接取最近保存的对应题名和关注点。明确要求闲聊时，`chat` 单独回复，不改草稿。
+- `recommend` 拟题，`discuss` 讨论方向，`clarify` 在缺少研究方向时询问必要信息。`edit` 用于明确编辑或采用已给候选，`configure` 用于用户授权整体配置。
+- [topic_sources.py](../src/litresearch/workbench/chat/topic_sources.py) 并发调用勾选的学术来源和已配置的 [DeepSeek 搜索](../src/litresearch/workbench/chat/web_search.py)。按可用年份、排除词及标识符去重。选题材料与正式调研的全文证据分开保存。
 - [projects.py](../src/litresearch/workbench/projects.py) 在 SQLite 写事务中复用未改动的草稿，按修订号保存，删除项目时可从回收站恢复。开始调研用同一编号将草稿转成任务，保留消息时间、候选题和网页链接。追加调研沿用父项目，独立保存版本草稿与消息。
-- [streaming.py](../src/litresearch/workbench/streaming.py) 将模型分片中的回答正文转为 SSE 事件，重试时替换临时回复，完整结果通过校验后再写入。前端用 [MarkdownReply.vue](../frontend/src/MarkdownReply.vue) 渲染并过滤 HTML 和链接。
+- [streaming.py](../src/litresearch/workbench/streaming.py) 将回答正文转为只追加的 SSE 事件。仅在正文显示前自动补救，研究对话若中途断开，会保留已接收部分并标注未完成。前端用 [MarkdownReply.vue](../frontend/src/MarkdownReply.vue) 渲染并过滤 HTML 和链接。
 - [memory.py](../src/litresearch/workbench/chat/memory.py) 以版本为单位增量压缩前文，按需调用 `POST /api/context/{id}/compress`。摘要用于理解用户意图，不能作为证据。原始对话始终可查。
 
 ### 建议的 8 分钟顺序

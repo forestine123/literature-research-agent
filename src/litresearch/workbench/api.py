@@ -508,17 +508,19 @@ def create_app(root=None):
         async def stream():
             nonlocal cursor
             while not await request.is_disconnected():
+                status = store.task_status(task_id)
                 rows = store.events(task_id, cursor)
                 for event in rows:
                     cursor = event["id"]
                     yield f"id: {cursor}\nevent: progress\ndata: {json.dumps(event, ensure_ascii=False)}\n\n"
-                status = store.get(task_id)["status"]
                 if (
                     status in ("completed", "failed", "interrupted", "paused", "cancelled")
                     and len(rows) < 300
                 ):
                     yield f"event: done\ndata: {json.dumps({'status': status})}\n\n"
                     break
+                if len(rows) == 300:
+                    continue
                 yield ": heartbeat\n\n"
                 await asyncio.sleep(0.5)
 

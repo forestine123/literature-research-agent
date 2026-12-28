@@ -16,12 +16,14 @@ class TaskCreation(Request):
 
 
 class DraftSuggestion(BaseModel):
+    rationale: str | None = None
     title: str
     focus: str
     source_ids: list[int] = Field(default_factory=list)
 
 
 class DraftSource(BaseModel):
+    source: str | None = None
     id: int
     title: str
     url: str
@@ -159,7 +161,7 @@ def projects_router(store: Store):
 
     @router.put("/{pid}/draft")
     def save(pid: str, value: DraftSave):
-        data = value.state.model_dump()
+        data = value.state.model_dump(exclude_none=True)
         research = data["research"]
         turns = data["turns"]
         topic = str(research.get("topic") or "").strip()

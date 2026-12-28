@@ -9,11 +9,19 @@ import pytest
 from fastapi.testclient import TestClient
 
 from litresearch.workbench.api import create_app
-from litresearch.workbench.chat import topics
+from litresearch.workbench.chat import topic_sources, topics
 from litresearch.workbench.chat.topic_form import SearchIntent, TopicInput, resolve_changes
 from litresearch.workbench.chat.web_search import clean_results, search_provider, search_web
 from litresearch.workbench.model import ModelClient, ModelError
 from litresearch.workbench.schemas import Provider, Request, Settings, current_year
+
+
+@pytest.fixture(autouse=True)
+def isolated_catalogs(monkeypatch):
+    async def no_papers(*args):
+        return [], []
+
+    monkeypatch.setattr(topic_sources.ScholarSearch, "search", no_papers)
 
 
 def official():
@@ -82,7 +90,7 @@ def test_topic_api_multiturn_and_reference_validation(tmp_path, monkeypatch):
     calls = []
     searches = []
 
-    async def search(provider, query):
+    async def search(provider, query, **kwargs):
         searches.append(query)
         return [
             {
@@ -106,7 +114,7 @@ def test_topic_api_multiturn_and_reference_validation(tmp_path, monkeypatch):
             if data["web_search"]:
                 assert data["results"][0]["summary"] == "检索摘要"
                 if len(calls) == 3:
-                    assert "网页序号" in parsed["correction"]
+                    assert "资料序号" in parsed["correction"]
                 ids = [99] if len(calls) == 2 else [1]
             else:
                 assert not data["results"]
@@ -114,12 +122,17 @@ def test_topic_api_multiturn_and_reference_validation(tmp_path, monkeypatch):
             result = {
                 "answer": "研究范围可进一步聚焦。",
                 "suggestions": [
-                    {"title": "中文问答忠实度评估", "focus": "比较评估指标", "source_ids": ids}
+                    {"title": "中文问答忠实度评估", "focus": "比较评估指标", "source_ids": ids},
+                    {
+                        "title": "知识问答来源比较",
+                        "focus": "比较引用策略",
+                        "source_ids": [1] if ids else [],
+                    },
                 ],
             }
         return json.dumps(result, ensure_ascii=False), (21, 7)
 
-    monkeypatch.setattr(topics, "search_web", search)
+    monkeypatch.setattr(topic_sources, "search_web", search)
     monkeypatch.setattr(ModelClient, "_post", post)
     body = {
         "topic": "中文问答",
@@ -133,12 +146,18 @@ def test_topic_api_multiturn_and_reference_validation(tmp_path, monkeypatch):
         reply = response.json()
         assert reply["suggestions"][0]["source_ids"] == [1]
         assert "summary" not in reply["sources"][0] and reply["usage"]["chat"]["calls"] == 3
-        assert reply["changes"] == {"topic": "中文问答忠实度评估", "focus": "比较评估指标"}
+        assert not reply["changes"] and len(reply["suggestions"]) == 2
         assert "test-token" not in response.text
         response = client.post(route, json={**body, "web_search": False})
         assert response.status_code == 200 and response.json()["sources"] == []
-        assert calls == ["SearchIntent", "Advice", "Advice", "SearchIntent", "Advice"]
-        assert searches == ["中文问答忠实度"]
+        assert calls == [
+            "SearchIntent",
+            "Recommendations",
+            "Recommendations",
+            "SearchIntent",
+            "Recommendations",
+        ]
+        assert searches == ["中文问答忠实度 arxiv paper"]
         assert client.get("/api/tasks").json() == [] and client.get("/api/sessions").json() == []
         assert client.get("/api/health").json()["running_chats"] == 0
         for bad in [
@@ -222,7 +241,7 @@ def test_direct_apply_uses_selected_candidate_and_only_changed_fields(tmp_path, 
     async def forbidden(*args):
         raise AssertionError("单独编辑草稿不应产生搜索请求")
 
-    monkeypatch.setattr(topics, "search_web", forbidden)
+    monkeypatch.setattr(topic_sources, "search_web", forbidden)
     monkeypatch.setattr(ModelClient, "_post", post)
     with TestClient(app) as client:
         response = client.post(
@@ -257,24 +276,27 @@ def test_optional_search_never_fabricates_sources_or_blocks_edits(case, monkeypa
         settings.web_search_enabled = False
     searched = []
 
-    async def search(*args):
+    async def search(*args, **kwargs):
         searched.append(True)
         raise ModelError("DeepSeek 搜索失败（HTTP 429）")
 
     async def post(self, provider, payload):
         data = json.loads(payload)
         if data["schema"]["title"] == "SearchIntent":
-            assert data["data"]["web_search"] == (case == "rate_limited")
+            assert data["data"]["web_search"] == (case != "disabled")
             result = {"action": "configure", "query": "论文资料", "changes": {"max_papers": 6}}
         else:
             assert not data["data"]["results"] and not data["data"]["web_search"]
             result = {
                 "answer": "可以从问答开始。",
-                "suggestions": [{"title": "问答评测", "focus": "比较准确率", "source_ids": []}],
+                "suggestions": [
+                    {"title": "问答评测", "focus": "比较准确率", "source_ids": []},
+                    {"title": "问答效率", "focus": "比较速度", "source_ids": []},
+                ],
             }
         return json.dumps(result), (2, 1)
 
-    monkeypatch.setattr(topics, "search_web", search)
+    monkeypatch.setattr(topic_sources, "search_web", search)
     monkeypatch.setattr(ModelClient, "_post", post)
     reply = asyncio.run(topics.discuss(settings, TopicInput(content="帮我填好")))
     assert bool(searched) == (case == "rate_limited")
@@ -318,20 +340,20 @@ def test_free_chat_preserves_history_without_search_or_form_edits(monkeypatch):
         body = json.loads(payload)
         assert body["data"]["history"][0]["content"] == "我家猫叫可乐"
         calls.append(body["schema"]["title"])
-        return json.dumps({"action": "chat", "answer": "可乐今天又去晒太阳了吗？"}), (25, 10)
+        return json.dumps({"answer": "可乐今天又去晒太阳了吗？"}), (25, 10)
 
     async def forbidden(*args):
         raise AssertionError("闲聊不应产生搜索请求")
 
-    monkeypatch.setattr(topics, "search_web", forbidden)
+    monkeypatch.setattr(topic_sources, "search_web", forbidden)
     monkeypatch.setattr(ModelClient, "_post", post)
     value = TopicInput(
-        content="那你记得它的名字吗",
+        content="先闲聊一下，那你记得它的名字吗",
         topic="已有题目",
         history=[{"role": "user", "content": "我家猫叫可乐"}],
     )
     result = asyncio.run(topics.discuss(config, value))
-    assert calls == ["SearchIntent"]
+    assert calls == ["FreeReply"]
     assert "可乐" in result["answer"]
     assert result["changes"] == {} and not result["sources"] and not result["suggestions"]
     with pytest.raises(ValueError):

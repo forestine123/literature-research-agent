@@ -443,6 +443,14 @@ class Store:
             )
             return [dict(row) for row in rows]
 
+    def task_status(self, task_id):
+        """事件流只需要状态，避免每次心跳都解析包括所有全文块的任务快照。"""
+        with self.connect() as db:
+            row = db.execute("SELECT status FROM tasks WHERE id=?", (task_id,)).fetchone()
+        if not row:
+            raise KeyError(task_id)
+        return row["status"]
+
     def events(self, task_id, after=0):
         with self.connect() as db:
             rows = db.execute(
