@@ -51,7 +51,7 @@ def configure_log(root: Path) -> None:
         log.addHandler(handler)
 
 
-def announce_ready(url: str, open_page: bool) -> None:
+def announce_ready(url: str, open_page: bool, console: bool = False) -> None:
     """等静态页面和本机接口都能访问后，再交给默认浏览器。"""
     opener = build_opener(ProxyHandler({}))
     for _ in range(80):
@@ -66,7 +66,8 @@ def announce_ready(url: str, open_page: bool) -> None:
         except OSError:
             time.sleep(0.25)
             continue
-        log.info("工作台已就绪  %s  ·  Ctrl+C 停止服务", url)
+        controls = "按 Q、Ctrl+C 或关闭主窗口停止服务" if console else "Ctrl+C 停止服务"
+        log.info("工作台已就绪  %s  ·  %s", url, controls)
         if open_page and not webbrowser.open(url):
             log.warning("无法打开默认浏览器，请手动访问 %s", url)
         return

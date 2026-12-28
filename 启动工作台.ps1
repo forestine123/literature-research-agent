@@ -3,11 +3,41 @@ param(
     [switch]$NoBrowser,
     [switch]$Status,
     [switch]$Follow,
-    [switch]$Reinstall
+    [switch]$Reinstall,
+    [switch]$NewWindow,
+    [Parameter(DontShow)][switch]$InConsole
 )
 
 $ErrorActionPreference = 'Stop'
 if ($Follow) { $Status = $true }
+
+function Test-WorkbenchConsole {
+    if ([Console]::IsOutputRedirected -or [Console]::IsInputRedirected) { return $false }
+    # Windows Terminal 和编辑器中的交互终端使用伪控制台，窗口句柄可能不可见。
+    if ($env:WT_SESSION -or $env:TERM_PROGRAM) { return $true }
+    if (-not ('WorkbenchWindow' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class WorkbenchWindow {
+    [DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow();
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+}
+'@
+    }
+    return [WorkbenchWindow]::IsWindowVisible([WorkbenchWindow]::GetConsoleWindow())
+}
+
+# 从隐藏终端或输出重定向启动时，交给用户可见的主窗口。状态查询留在调用端。
+if (-not $Status -and -not $InConsole -and ($NewWindow -or -not (Test-WorkbenchConsole))) {
+    $windowArgs = @('-NoLogo', '-NoProfile', '-File', ('"{0}"' -f $PSCommandPath), '-InConsole')
+    if ($NoBrowser) { $windowArgs += '-NoBrowser' }
+    if ($Reinstall) { $windowArgs += '-Reinstall' }
+    Start-Process -FilePath 'powershell.exe' -WindowStyle Normal -WorkingDirectory $PSScriptRoot -ArgumentList $windowArgs
+    Write-Host '已打开知序工作台主窗口，请在该窗口查看启动进度和停止服务。'
+    return
+}
+
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 
@@ -31,11 +61,14 @@ function Get-WorkbenchHealth([string]$Address) {
 
 Push-Location -LiteralPath $PSScriptRoot
 $oldEncoding = $env:PYTHONUTF8
+$oldTitle = $null
+$instance = $null
 try {
     $env:PYTHONUTF8 = '1'
     $port = if ($env:LITRESEARCH_PORT) { [int]$env:LITRESEARCH_PORT } else { 8765 }
     if ($port -lt 1 -or $port -gt 65535) { throw 'LITRESEARCH_PORT 必须在 1 到 65535 之间' }
     $url = "http://127.0.0.1:$port"
+    $title = "知序工作台 · $port"
     $data = if ($env:LITRESEARCH_DATA) { $env:LITRESEARCH_DATA } else { 'data' }
     $data = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($data)
     $log = Join-Path $data 'logs\workbench.log'
@@ -55,7 +88,10 @@ try {
         if (-not $Status -and -not $NoBrowser) {
             Start-Process -FilePath $url
         }
-        if (-not $Status) { Write-Host '已复用现有服务。更新代码后，请先在原窗口按 Ctrl+C，再重新启动。' }
+        if (-not $Status) {
+            Write-Host "已复用现有服务。请在「$title」主窗口按 Q 停止。"
+            try { [void](New-Object -ComObject WScript.Shell).AppActivate($title) } catch { }
+        }
     } elseif ($Status) {
         Write-WorkbenchStep '工作台未运行'
     }
@@ -69,6 +105,16 @@ try {
         return
     }
     if ($listening) { return }
+    # 首次安装和前端构建期间端口尚未监听，拦住连续双击触发的第二次构建。
+    $created = $false
+    $instance = [System.Threading.Mutex]::new($false, "Local\LitResearch-Window-$port", [ref]$created)
+    if (-not $created) {
+        Write-WorkbenchStep '工作台正在启动或退出，请查看原窗口。'
+        return
+    }
+    $oldTitle = $Host.UI.RawUI.WindowTitle
+    $Host.UI.RawUI.WindowTitle = $title
+    Write-Host '主窗口  ·  运行期间请保留此窗口。按 Q、Ctrl+C 或关闭窗口可停止服务。' -ForegroundColor Yellow
     foreach ($command in @('uv.exe','node.exe','npm.cmd')) {
         if (-not (Get-Command $command -ErrorAction SilentlyContinue)) {
             throw "找不到 $command，请安装 uv 和 Node.js 并重新打开 PowerShell。"
@@ -100,11 +146,22 @@ try {
         if ($LASTEXITCODE -ne 0) { throw '前端构建失败。依赖损坏可使用 -Reinstall 重装。' }
     } finally { Pop-Location }
     Write-WorkbenchStep '[4/4] 启动服务，等待健康检查'
-    $arguments = @('run','--no-sync','litresearch-web')
+    $environment = if ($env:UV_PROJECT_ENVIRONMENT) { $env:UV_PROJECT_ENVIRONMENT } else { '.venv' }
+    $python = Join-Path $environment 'Scripts\python.exe'
+    $arguments = @('-m','litresearch.cli','--console-owner',"$PID")
     if (-not $NoBrowser) { $arguments += '--open-browser' }
-    & uv.exe @arguments
+    & $python @arguments
     if ($LASTEXITCODE -ne 0) { throw "工作台退出，退出码 $LASTEXITCODE。请查看上方日志。" }
+} catch {
+    if ($InConsole) {
+        Write-Host $_.Exception.Message -ForegroundColor Red
+        [void](Read-Host '按 Enter 关闭窗口')
+        exit 1
+    }
+    throw
 } finally {
+    if ($null -ne $instance) { $instance.Dispose() }
+    if ($null -ne $oldTitle) { $Host.UI.RawUI.WindowTitle = $oldTitle }
     $env:PYTHONUTF8 = $oldEncoding
     Pop-Location
 }

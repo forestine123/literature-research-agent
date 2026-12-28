@@ -51,7 +51,7 @@ from .vectors import VectorIndex
 def create_app(root=None):
     root = Path(root or os.environ.get("LITRESEARCH_DATA", "data"))
     store = Store(root)
-    running, cancels = {}, {}
+    running = {}
     stopping: dict[str, str] = {}
     chats = {}
     live_chats = {}
@@ -61,8 +61,11 @@ def create_app(root=None):
     async def lifespan(app):
         store.reconcile()
         yield
-        for signal in cancels.values():
-            signal.set()
+        # 关闭主窗口沿用暂停流程，保留最近完整的检查点和用户已发出的取消指令。
+        for task_id, job in running.items():
+            if not job.done() and task_id not in stopping:
+                stopping[task_id] = "paused"
+                job.cancel()
         tasks = list(running.values()) + list(chats.values()) + list(topic_requests)
         if tasks:
             done, pending = await asyncio.wait(tasks, timeout=5)
@@ -104,12 +107,9 @@ def create_app(root=None):
     def launch(task_id):
         if task_id in running or not store.claim(task_id):
             raise HTTPException(409, "任务正在运行或已经完成")
-        signal = asyncio.Event()
-        cancels[task_id] = signal
         try:
-            engine = Engine(store, task_id, signal)
+            engine = Engine(store, task_id)
         except Exception as exc:
-            cancels.pop(task_id, None)
             reason = (
                 "历史调研配置已不符合当前限制，请使用追加调研调整参数。"
                 if isinstance(exc, ValueError)
@@ -126,7 +126,6 @@ def create_app(root=None):
             if target and job.cancelled():
                 finish_control(task_id, target)
             running.pop(task_id, None)
-            cancels.pop(task_id, None)
 
         background.add_done_callback(finished)
 
@@ -650,14 +649,39 @@ def main():
 
     parser = argparse.ArgumentParser(description="知序文献调研工作台")
     parser.add_argument("--open-browser", action="store_true")
+    parser.add_argument("--console-owner", type=int, help=argparse.SUPPRESS)
     args = parser.parse_args()
     root = Path(os.environ.get("LITRESEARCH_DATA", "data"))
     port = int(os.environ.get("LITRESEARCH_PORT", "8765"))
     configure_log(root)
     app = create_app(root)
     url = f"http://127.0.0.1:{port}"
-    Thread(target=announce_ready, args=(url, args.open_browser), daemon=True).start()
-    try:
-        uvicorn.run(app, host="127.0.0.1", port=port, workers=1, access_log=False)
-    finally:
-        log.info("工作台已停止")
+    ready = Thread(
+        target=announce_ready,
+        args=(url, args.open_browser, args.console_owner is not None),
+        daemon=True,
+    )
+    options = dict(host="127.0.0.1", port=port, workers=1, access_log=False)
+    if args.console_owner is None:
+        ready.start()
+        try:
+            uvicorn.run(app, **options)
+        finally:
+            log.info("工作台已停止")
+        return
+
+    if os.name != "nt" or args.console_owner <= 0:
+        parser.error("工作台需要有效的 Windows 启动窗口")
+    from .windows_console import console_owner
+
+    server = uvicorn.Server(uvicorn.Config(app, timeout_graceful_shutdown=2, **options))
+    with console_owner(server, args.console_owner):
+        ready.start()
+        try:
+            server.run()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            log.info("工作台已停止")
+        if not server.started:
+            raise SystemExit(1)
